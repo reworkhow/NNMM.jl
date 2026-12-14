@@ -126,18 +126,17 @@ function MTBayesABC_samplerII!(xArray,
                     alphaArray,
                     vare, #mme.R.val, t-by-t
                     varEffects, # vector of length #SNPs, each element is a t-by-t covariance matrix
-                    BigPi) #genotypes.π
+                    BigPi; rng=Random.default_rng()) #genotypes.π
 
     nMarkers = length(xArray)
     ntraits  = length(alphaArray)
 
     Rinv     = inv(vare) #inv(mme.R.val)
     Ginv     = inv.(varEffects)
+    labels   = collect(keys(BigPi))
 
-    β        = zeros(typeof(betaArray[1][1]),ntraits)
     newα     = zeros(typeof(alphaArray[1][1]),ntraits)
     oldα     = zeros(typeof(alphaArray[1][1]),ntraits)
-    δ        = zeros(typeof(deltaArray[1][1]),ntraits)
     w        = zeros(typeof(wArray[1][1]),ntraits) #for rhs
 
     nlable    = length(BigPi) #e.g.,length(Dict([1.0; 1.0]=>0.3,[0.0; 0.0]=>0.7))=2
@@ -149,7 +148,7 @@ function MTBayesABC_samplerII!(xArray,
 
 
     iloci=1
-    for i in keys(BigPi)
+    for i in labels
         D  = diagm(i)
         RinvLhs[iloci] = D*Rinv*D # D*inv(R)*D
         RinvRhs[iloci] = Rinv*D   # inv(R)*D
@@ -160,42 +159,34 @@ function MTBayesABC_samplerII!(xArray,
         x, xRinv = xArray[marker], xRinvArray[marker]
 
         for trait = 1:ntraits
-            β[trait]  = betaArray[trait][marker]
-         oldα[trait]  = newα[trait] = alphaArray[trait][marker]
-            δ[trait]  = deltaArray[trait][marker]
+            oldα[trait] = alphaArray[trait][marker]
             w[trait]  = dot(xRinv,wArray[trait])+xpRinvx[marker]*oldα[trait] #w=xj'(ycorr+xj) t-by-1
         end
 
         #full conditional distribution of β
-        stdnorm = randn(ntraits)
+        stdnorm = randn(rng,ntraits)
         iloci=1
+        marker_precision = Ginv[length(Ginv) == 1 ? 1 : marker]
         for pi_t in values(BigPi)
-            lhs       = RinvLhs[iloci]*xpRinvx[marker]+Ginv[marker]  #C: t-by-t
+            lhs       = RinvLhs[iloci]*xpRinvx[marker]+marker_precision
             rhs       = RinvRhs[iloci]'w  #t-by-1
-            invLhs    = inv(lhs)
-            invLhsC   = cholesky(Hermitian(invLhs)).L # L, where LL'=invLhs Q:why Hermitian
-            gHat      = invLhs*rhs  #t-by-1
-            logDelta[iloci] = -0.5*(log(det(lhs))-rhs'gHat)+log(pi_t)
-            βeta[iloci]     = gHat + invLhsC*stdnorm  #var(Lz)=LL'=invLhs=inv(C)
+            factor = cholesky(Symmetric(lhs))
+            gHat = factor \ rhs
+            logDelta[iloci] = (dot(rhs, gHat) - logdet(factor)) / 2 + log(pi_t)
+            βeta[iloci] = gHat + factor.U \ stdnorm
             iloci += 1
         end
 
         #marginal full conditional probability of δ
-        for l in 1:nlable
-          denominator_l = 0.0  #denominator
-          for i in 1:nlable
-            denominator_l += exp(logDelta[i]-logDelta[l])
-          end
-          probDelta[l]=1/denominator_l
-        end
-
-
+        peak = maximum(logDelta)
+        @. probDelta = exp(logDelta - peak)
+        probDelta ./= sum(probDelta)
 
         #choose label
-        whichlabel = rand(Categorical(probDelta)) #e.g., 1 means the 1st label
-        δ           = copy(collect(keys(BigPi))[whichlabel]) ##copy required,otherwise modifiying keys(BigPi)
+        whichlabel = rand(rng,Categorical(probDelta)) #e.g., 1 means the 1st label
+        δ           = labels[whichlabel]
         β           = βeta[whichlabel]
-        newα        = diagm(δ)*β
+        newα       .= δ .* β
 
 
         # adjust for locus j

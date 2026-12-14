@@ -37,26 +37,7 @@ Author: NNMM.jl Team
 
 
 # Fast elementwise activation derivative for built-in activations (avoids ForwardDiff).
-function activation_derivative(activation_function, x)
-    fname = string(nameof(typeof(activation_function)))
-    T = eltype(x)
-
-    if occursin("mylinear", fname)
-        return fill(one(T), size(x))
-    elseif occursin("mytanh", fname)
-        y = activation_function.(x)
-        return one(T) .- y .^ 2
-    elseif occursin("mysigmoid", fname)
-        y = activation_function.(x)
-        return y .* (one(T) .- y)
-    elseif occursin("myrelu", fname)
-        return ifelse.(x .> zero(T), one(T), zero(T))
-    elseif occursin("myleakyrelu", fname)
-        return ifelse.(x .> zero(T), one(T), T(0.01))
-    else
-        return ForwardDiff.derivative.(activation_function, x)
-    end
-end
+activation_derivative(f, x) = scalar_activation_derivative.(Ref(f), x)
 
 #helper 1: calculate gradiant of all latent traits for all individual
 function calc_gradient_z(ylats,yobs,weights_NN,σ_ylats,σ_yobs,ycorr,activation_function,ycorr_yobs) #ycorr is 1->2, ycorr_yobs is 2->3
@@ -89,53 +70,7 @@ end
 
 #helper 3: one iterations of HMC to sample Z
 #ycor is a temporary variable to save ycorr after reshape; ycorr is residual for latent traits
-function hmc_one_iteration(nLeapfrog,ϵ,ylats_old,yobs,weights_NN,σ_ylats,σ_yobs,ycorr,activation_function,ycorr_yobs)
-    nobs, ntraits  = size(ylats_old)
-    ylats_old = copy(ylats_old)
-    ylats_new = copy(ylats_old)
-    is_linear_activation = occursin("mylinear", string(nameof(typeof(activation_function))))
-    T = eltype(ylats_new)
-    ϵT = T(ϵ)
 
-    #step 1: Initiate Φ from N(0,M)
-    Φ = randn(T, nobs, ntraits) #rand(n,Normal(0,M=1.0)), tuning parameter: M
-    log_p_old = calc_log_p_z(ylats_old,yobs,weights_NN,σ_ylats,σ_yobs,ycorr,activation_function,ycorr_yobs) - 0.5*sum(Φ.^2,dims=2)  #(n,1)
-    #step 2: update (ylats,Φ) from 10 leapfrog
-    #2(a): update Φ
-    Φ += (ϵT/2) * calc_gradient_z(ylats_new,yobs,weights_NN,σ_ylats,σ_yobs,ycorr,activation_function,ycorr_yobs)  #(n,l1)
-    for leap_i in 1:nLeapfrog
-       #2(b) update latent traits
-       ylats_tmp = copy(ylats_new) #ylat before update
-       ylats_new += ϵT * Φ  # (n,l1)
-       ycorr     += ϵT * Φ  #update ycorr due to change of Z
-       if is_linear_activation
-           ycorr_yobs += (ylats_tmp - ylats_new) * weights_NN
-       else
-           ycorr_yobs += (activation_function.(ylats_tmp)-activation_function.(ylats_new))*weights_NN #update ycorr_yobs due to change of Z
-       end
-       #(c) half step of phi
-       if leap_i == nLeapfrog
-           #2(c): update Φ
-           Φ += (ϵT/2) * calc_gradient_z(ylats_new,yobs,weights_NN,σ_ylats,σ_yobs,ycorr,activation_function,ycorr_yobs)
-       else
-           #2(a)+2(c): update Φ
-           Φ += ϵT * calc_gradient_z(ylats_new,yobs,weights_NN,σ_ylats,σ_yobs,ycorr,activation_function,ycorr_yobs)
-       end
-    end
-
-    #Step3. acceptance rate
-    log_p_new = calc_log_p_z(ylats_new,yobs,weights_NN,σ_ylats,σ_yobs,ycorr,activation_function,ycorr_yobs) - 0.5*sum(Φ.^2,dims=2) #(n,1)
-    r         = exp.(log_p_new - log_p_old)  # (n,1)
-    nojump    = rand(T, nobs) .> r  # bool (n,1)
-
-    for i in 1:nobs
-        if nojump[i]
-            ylats_new[i,:] = ylats_old[i,:]
-        end
-    end
-
-    return ylats_new
-end
 
 # Masked HMC update: only update missing entries, conditioning on observed middle-layer values.
 #
@@ -162,7 +97,7 @@ function hmc_one_iteration_masked(
 
     ylats_old = copy(ylats_old)
     ylats_new = copy(ylats_old)
-    is_linear_activation = occursin("mylinear", string(nameof(typeof(activation_function))))
+    is_linear_activation = activation_function === identity
     T = eltype(ylats_new)
     ϵT = T(ϵ)
 

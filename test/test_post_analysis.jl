@@ -10,8 +10,7 @@ using DelimitedFiles
     geno_path = Datasets.dataset("genotypes_1000snps.txt", dataset_name="simulated_omics_data")
     pheno_path = Datasets.dataset("phenotypes_sim.txt", dataset_name="simulated_omics_data")
     
-    data_dir = joinpath(@__DIR__, "fixtures", "post_analysis")
-    mkpath(data_dir)
+    data_dir = mktempdir()
     
     pheno_df = CSV.read(pheno_path, DataFrame)
     
@@ -47,41 +46,19 @@ using DelimitedFiles
     ]
     
     # Run NNMM and capture result
-    result = runNNMM(layers, equations; chain_length=5, printout_frequency=100)
+    output_dir = joinpath(data_dir,"fit")
+    result = runNNMM(layers, equations; chain_length=5, printout_frequency=100, output_folder=output_dir)
     
     @testset "GWAS Model Frequency" begin
-        # Find the marker effects file from output
-        output_dir = "nnmm_results60"  # Will be created by latest run
-        marker_file = nothing
-        
-        # Find any output directory with marker effects
-        for dir in readdir(".")
-            if startswith(dir, "nnmm_results")
-                potential_file = joinpath(dir, "MCMC_samples_marker_effects_geno_omic1.txt")
-                if isfile(potential_file)
-                    marker_file = potential_file
-                    break
-                end
-            end
-        end
-        
-        if marker_file !== nothing
-            # Test GWAS model frequency
-            gwas_result = GWAS(marker_file)
-            
-            @test gwas_result !== nothing
-            @test typeof(gwas_result) <: DataFrame
-            @test :marker_ID in propertynames(gwas_result)
-            @test :modelfrequency in propertynames(gwas_result)
-            
-            # Model frequency should be between 0 and 1
-            @test all(x -> 0.0 <= x <= 1.0, gwas_result.modelfrequency)
-        else
-            @info "Skipping GWAS test: no marker effects file found"
-            @test true  # Pass to avoid test failure
-        end
+        marker_file = joinpath(output_dir,"MCMC_samples_marker_effects_geno_omic1.txt")
+        @test isfile(marker_file)
+        gwas_result = GWAS(marker_file)
+        @test gwas_result isa DataFrame
+        @test :marker_ID in propertynames(gwas_result)
+        @test :modelfrequency in propertynames(gwas_result)
+        @test all(x -> 0 <= x <= 1,gwas_result.modelfrequency)
     end
-    
+
     @testset "getEBV Function" begin
         # Test getting EBV from results
         if haskey(result, "EBV_NonLinear")
@@ -109,7 +86,5 @@ using DelimitedFiles
         @test true  # Placeholder - describe is called during runNNMM
     end
     
-    # Cleanup
-    rm(data_dir, recursive=true, force=true)
 end
 

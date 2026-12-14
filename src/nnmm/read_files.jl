@@ -1,3 +1,32 @@
+function missing_tokens(value)
+    values = value isa AbstractVector ? value : [value]
+    unique(["NA"; string.(values); [string(Int(v)) for v in values if v isa Real && !(v isa Bool) && isfinite(v) && isinteger(v) && typemin(Int) <= v <= typemax(Int)]])
+end
+observed_ids(tables, traits) = Set(string(row[1]) for (table, names) in zip(tables, traits)
+    for row in eachrow(table) if any(name -> !ismissing(row[name]), names))
+
+# One row per genotyped animal; shared covariates must agree when both are observed.
+function align_layer_tables(ids, tables...)
+    allunique(ids) || throw(ArgumentError("Duplicate genotype IDs"))
+    out = DataFrame(ID=ids)
+    for table in tables
+        allunique(table.ID) && !any(ismissing, table.ID) || throw(ArgumentError("Invalid layer IDs"))
+        issubset(table.ID, ids) || throw(ArgumentError("Layer contains IDs without genotypes"))
+        index = Dict(id => i for (i, id) in enumerate(table.ID))
+        rows = [get(index, id, 0) for id in ids]
+        for name in names(table)[2:end]
+            values = [i == 0 ? missing : table[i, name] for i in rows]
+            if name in names(out)
+                all(ismissing(a) || ismissing(b) || isequal(a,b) for (a,b) in zip(out[!,name],values)) ||
+                    throw(ArgumentError("Conflicting shared column $name"))
+                values = coalesce.(out[!,name], values)
+            end
+            out[!,name] = values
+        end
+    end
+    out
+end
+
 #=
 ================================================================================
 Data Reading Functions for NNMM
@@ -32,7 +61,7 @@ Read genotype data for the NNMM model (layer 1).
 
 # Keyword Arguments
 - `method`: Bayesian method ("BayesA", "BayesB", "BayesC", "RR-BLUP", "GBLUP", "BayesL")
-- `Pi`: Prior inclusion probability (default: 0.0)
+- `Pi`: Prior exclusion probability (probability of a zero effect; default: 0.0)
 - `estimatePi`: Whether to estimate Pi (default: true)
 - `G_is_marker_variance`: If true, G is marker variance; if false, G is genetic variance
 - `df`: Degrees of freedom for prior (default: 4.0)
@@ -55,7 +84,7 @@ function nnmm_get_genotypes(file::Union{AbstractString,Array{Float64,2},Array{Fl
                        ## format:
                        separator = ',', header = true, double_precision = false,
                        ## quality control:
-                       quality_control = true, MAF = 0.01, missing_value = 9.0,
+                       quality_control = true, MAF = 0.01, missing_value = 9.0, reference_ids = nothing, informative_bounds = (),
                        ## others:
                        center = true, starting_value = false,
                        ## output:
@@ -82,9 +111,9 @@ function nnmm_get_genotypes(file::Union{AbstractString,Array{Float64,2},Array{Fl
         etv[1] = String #individual ID
         close(myfile)
         #read a large genotype file
-        data      = CSV.read(file,DataFrame,types=etv,delim = separator,header=false,skipto=(header==true ? 2 : 1))
+        data      = CSV.read(file,DataFrame,types=etv,delim = separator,header=false,strict=true,missingstring=(missing_value isa String && isnothing(tryparse(Float64,missing_value)) ? unique(["", "NA",missing_value]) : ["","NA"]),skipto=(header==true ? 2 : 1))
         obsID     = map(string,data[!,1])
-        genotypes = map(data_type, Matrix(data[!,2:end]))
+        genotypes = data_type.(coalesce.(Matrix(data[!,2:end]),NaN))
         #clean memory
         #data = nothing
         #GC.gc()
@@ -132,12 +161,20 @@ function nnmm_get_genotypes(file::Union{AbstractString,Array{Float64,2},Array{Fl
     #preliminary summary of genotype
     nObs,nMarkers = size(genotypes)       #number of individuals and molecular markers
 
+    informative = isnothing(reference_ids) ? trues(nObs) : map(id -> id in reference_ids, collect(obsID))
+    for bounds in informative_bounds
+        size(bounds,1)==nObs || throw(DimensionMismatch("Censoring bounds must follow genotype IDs"))
+        informative .|= vec(any(isfinite,bounds;dims=2))
+    end
+    reference_rows = findall(informative)
+    isempty(reference_rows) && throw(ArgumentError("No genotyped individuals with observed responses"))
     #Naive Quality Control 1, replace missing values with column means
-    if quality_control == true
+    if !isGRM
+        sentinel = missing_value isa Real ? missing_value : tryparse(Float64,missing_value)
         for genoi in eachcol(genotypes)
-            missing_obs        = findall(x->x==float(missing_value),genoi)
-            nonmissing_obs     = deleteat!(collect(1:nObs),missing_obs)
-            genoi[missing_obs] .= mean(genoi[nonmissing_obs])
+            missing_obs        = findall(x->isnan(x) || x==sentinel,genoi)
+            nonmissing_obs     = filter(i -> isfinite(genoi[i]) && genoi[i]!=sentinel,reference_rows)
+            genoi[missing_obs] .= (isempty(nonmissing_obs) ? data_type(NaN) : mean(view(genoi,nonmissing_obs)))
             if findfirst(x->(x>2.0||x<0.0),genoi) != nothing #issue71, genotype score
                 @warn "genotype scores out of the range 0 to 2 are found."
             end
@@ -145,13 +182,19 @@ function nnmm_get_genotypes(file::Union{AbstractString,Array{Float64,2},Array{Fl
         printstyled("Missing values ($missing_value) are replaced by column means.\n",bold=true)
     end
 
-    markerMeans   = center==true ? center!(genotypes) : mean(genotypes,dims=1) #centering genotypes or not
+    markerMeans = if center && isnothing(reference_ids)
+        center!(genotypes)
+    else
+        means = mean(view(genotypes,reference_rows,:),dims=1)
+        center && (genotypes .-= means)
+        means
+    end
     p             = markerMeans/data_type(2.0)       #allele frequency
 
     #Naive Quality Control 2, minor allel frequency & fixed loci
     if quality_control == true
          select1   = MAF .< vec(p) .< 1-MAF
-         select2   = vec(var(genotypes,dims=1)) .!= 0
+         select2   = vec(var(view(genotypes,reference_rows,:),dims=1)) .!= 0
          select    = select1 .& select2
          genotypes = genotypes[:,select]
          p         = p[:,select]
@@ -226,7 +269,7 @@ Read omics data for the NNMM model (layer 2 / middle layer).
 # Keyword Arguments
 - `omics_name`: Vector of column names to use as omics features (required)
 - `method`: Bayesian method ("BayesA", "BayesB", "BayesC", "RR-BLUP", "BayesL")
-- `Pi`: Prior inclusion probability (default: 0.0)
+- `Pi`: Prior exclusion probability (probability of a zero effect; default: 0.0)
 - `estimatePi`: Whether to estimate Pi (default: true)
 - `G_is_marker_variance`: If true, G is marker variance; if false, G is genetic variance
 - `df`: Degrees of freedom for prior (default: 4.0)
@@ -278,7 +321,7 @@ function nnmm_get_omics(file::AbstractString, G = false;
         end
   
         #read omics file
-        data      = CSV.read(file,DataFrame,delim = separator,header=header,missingstring=missing_value) #include omics and other covariates/random effects data
+        data      = CSV.read(file,DataFrame,delim = separator,header=header,types=Dict(1=>String),missingstring=missing_tokens(missing_value)) #include omics and other covariates/random effects data
         data[!,1]  = string.(data[!,1]) #convert the first column to string
         obsID     = data[!,1]
 
@@ -366,7 +409,7 @@ function read_phenotypes(file::AbstractString;
     printstyled("The missing value ($missing_value) is set to `missing`.\n",bold=false, color=:green)
 
     #read phenotypes file
-    data      = CSV.read(file,DataFrame,delim = separator,header=header,missingstring=missing_value)
+    data      = CSV.read(file,DataFrame,delim = separator,header=header,types=Dict(1=>String),missingstring=missing_tokens(missing_value))
     data[!,1]  = string.(data[!,1]) #convert the first column to string
     
     #summary of phenotypes data

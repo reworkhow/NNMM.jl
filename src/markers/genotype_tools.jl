@@ -231,7 +231,7 @@ function set_marker_hyperparameters_variances_and_pi(mme::MME)
     if mme.M != 0
         for Mi in mme.M
             #(1) Pi in multi-trait analysis
-            if (mme.nModels !=1 || mme.MCMCinfo.RRM != false) && Mi.π==0.0 && !(Mi.method in ["RR-BLUP","BayesL"])
+            if (mme.nModels !=1 || mme.MCMCinfo.RRM != false) && !Mi.G.constraint && Mi.π==0.0 && !(Mi.method in ["RR-BLUP","BayesL"])
                 println()
                 printstyled("Pi (Π) is not provided.\n",bold=false)
                 printstyled("Pi (Π) is generated assuming all markers have effects on all traits.\n",bold=false)
@@ -333,11 +333,13 @@ end
 
 function genetic2marker(M::Genotypes, π::Real)
     πf = Float64(π)
+    πf == 1 && throw(ArgumentError("Pi=1 requires an explicit marker-scale G (G_is_marker_variance=true)"))
     M.G.val = M.genetic_variance.val / ((1 - πf) * M.sum2pq)
 end
 
 function genetic2marker(M::Omics, π::Real)
     πf = Float64(π)
+    πf == 1 && throw(ArgumentError("Pi=1 requires an explicit marker-scale G (G_is_marker_variance=true)"))
     # Omics features are general continuous covariates; unlike genotype markers (0/1/2),
     # there is no closed-form `sum2pq` based on allele frequencies. To make the prior
     # invariant to feature scaling, use the sum of per-feature variances as the
@@ -347,8 +349,10 @@ function genetic2marker(M::Omics, π::Real)
     sumvar = 0.0
     if M.data isa DataFrame
         # Prefer column-wise accumulation to avoid materializing a dense matrix.
+        rows = M.trait_names === false ? axes(M.data,1) :
+            findall(i -> any(t -> !ismissing(M.data[i,t]), M.trait_names), axes(M.data,1))
         for fid in M.featureID
-            col = M.data[!, fid]
+            col = M.data[rows, fid]
             v = filter(isfinite, skipmissing(col))
             if length(v) >= 2
                 sumvar += var(v; corrected=true)

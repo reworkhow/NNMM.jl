@@ -393,13 +393,14 @@ function make_dataframes(df,mme)
     # Check missing levels in factors
     #***************************************************************************
     #check training data with model equations
+    required = train_index
+    if mme.nonlinear_function != false && mme.latent_traits != false
+        required = filter(i -> !ismissing(mme.yobs[i]) || any(mme.missingPattern[i,:]), train_index)
+    end
     for term in mme.modelTerms
         for i = 1:term.nFactors
-          if term.factors[i] != :intercept && any(ismissing,df_whole[train_index,term.factors[i]])
-            printstyled("Missing values are found in column ",term.factors[i]," for some observations.",
-            "Effects of this variable on such observations are considered as zeros. ",
-            "It will be used in the estimation of this effect. Users may impute missing values before the analysis \n",
-            bold=false,color=:red)
+          if term.factors[i] != :intercept && any(v -> ismissing(v) || (v isa Real && !isfinite(v)), df_whole[required,term.factors[i]])
+            throw(ArgumentError("Missing required model term $(term.factors[i]); provide covariates for fitted animals"))
           end
         end
     end
@@ -450,10 +451,16 @@ function make_incidence_matrices(mme,df_whole,train_index)
     #***************************************************************************
     #check whehter all levels in output_X exist in training data
     #e.g, g1,g2,g6 in output but g6 doesn't exist in g1,g2
-    for term in mme.MCMCinfo.prediction_equation
+    for term in (mme.output_ID == false ? String[] : keys(mme.modelTermDict))
         Zout = mkmat_incidence_factor(string(mme.modelTermDict[term].iModel) .* mme.output_ID,
                vcat(Tuple([string(i) .* df_whole[!,1] for i=1:mme.nModels])...))
         mme.output_X[term] = Zout*mme.modelTermDict[term].X
+        factors = filter(!=(:intercept), mme.modelTermDict[term].factors)
+        if !isempty(factors) && mme.modelTermDict[term].nLevels > 0
+            unknown = vec(any(map(v -> ismissing(v) || (v isa Real && !isfinite(v)), Matrix(df_whole[:,factors])), dims=2))
+            unknown = Zout * repeat(unknown, mme.nModels) .> 0
+            mme.output_X[term][unknown,:] .= NaN
+        end
     end
     #***************************************************************************
     #Training data
@@ -490,8 +497,8 @@ function init_mixed_model_equations(mme,df,starting_value)
         for trm in mme.modelTerms
             if !isempty(trm.factors) && trm.factors[1] == :intercept
                 trait_sym = Symbol(trm.iTrait)
-                if trait_sym in names(df)
-                    mean_val = mean(filter(isfinite, skipmissing(df[!, trait_sym])))
+                if trait_sym in propertynames(df)
+                    mean_val = mean(filter(isfinite, skipmissing(df[mme.invweights .> 0, trait_sym])))
                     mme.sol[trm.startPos] = mme.MCMCinfo.double_precision ? Float64(mean_val) : Float32(mean_val)
                 end
             end
@@ -530,35 +537,10 @@ end
 
 
 #multi-trait constraint on R: modify df and scale for residual variance
-function R_constraint!(mme)
-    #print
-    printstyled("Constraint on residual variance-covariance matrix (i.e., zero covariance)\n",bold=false,color=:green)
-    #check
-    if mme.nModels == 1 && mme.R.constraint==true
-        error("constraint==true is for multi-trait only")
-    end
-    #modify df and scale
-    mme.R.df    = mme.R.df - mme.nModels
-    mme.R.scale = Diagonal(mme.R.scale/(mme.R.df - 1))*(mme.R.df-2)/mme.R.df #Diagonal(R_prior_mean)*(ν-2)/ν, a diagonal matrix
-end
+
 
 #multi-trait constraint on G: modify df and scale for marker effect variance
-function G_constraint!(mme)
-    if length(mme.M) > 0
-        for Mi in mme.M
-            #print
-            geno_name = Mi.name
-            printstyled("Constraint on marker effect variance-covariance matrix (i.e., zero covariance) for $geno_name \n",bold=false,color=:green)
-            #check
-            if mme.nModels == 1 && Mi.G.constraint==true
-                error("constraint==true is for multi-trait only")
-            end
-            #modify df and scale
-            Mi.G.df    = Mi.G.df - mme.nModels
-            Mi.G.scale = Diagonal(Mi.G.scale/(Mi.G.df - 1))*(Mi.G.df-2)/Mi.G.df #a diagonal matrix
-        end
-    end
-end
+
 
 
 #TO-DO: multi-trait constraint on non-genetic random effects: modify df and scale

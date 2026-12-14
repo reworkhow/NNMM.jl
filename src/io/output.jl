@@ -255,7 +255,7 @@ function output_result(mme,output_folder,
 	          myvar         = "neural_networks_bias_and_weights"
 	          samplesfile   = output_file*"_"*myvar*".txt"
 	          samples       = readdlm(samplesfile,',',header=false)
-	          names         = ["bias";"weight".*string.(1:(size(samples,2)-1))]
+	          names         = string.(mme.lhsVec)
 	          samplemean    = vec(mean(samples,dims=1))
 	          samplevar     = vec(std(samples, dims=1, corrected=true))
 	          output[myvar] = DataFrame([vec(names) samplemean samplevar],[:weights,:Estimate,:SD])
@@ -323,7 +323,7 @@ function getEBV(mme,traiti)
     EBV=zeros(length(mme.output_ID))
 
     location_parameters = reformat2dataframe([getNames(mme) mme.sol zero(mme.sol)])
-    for term in keys(mme.output_X)
+    for term in mme.MCMCinfo.prediction_equation
         mytrait, effect = split(term,':')
         if mytrait == traiti_name
             sol_term     = map(Float64,location_parameters[(location_parameters[!,:Effect].==effect).&(location_parameters[!,:Trait].==traiti_name),:Estimate])

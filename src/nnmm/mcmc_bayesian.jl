@@ -56,12 +56,8 @@ function nnmm_MCMC_BayesianAlphabet(mme1,df1,mme2,df2)
     missing_phenotypes1       = mme1.MCMCinfo.missing_phenotypes
     is_multi_trait1           = mme1.nModels != 1
     is_nnbayes_partial       = mme1.nonlinear_function != false && mme1.is_fully_connected==false
-    is_activation_fcn        = mme1.is_activation_fcn
     nonlinear_function       = mme1.nonlinear_function
-    is_linear_activation     = false
-    if is_activation_fcn == true && nonlinear_function != false
-        is_linear_activation = occursin("mylinear", string(nameof(typeof(nonlinear_function))))
-    end
+    is_linear_activation = nonlinear_function === identity
     causal_structure         = false
     debug_scale              = get(ENV, "NNMM_DEBUG_SCALE", "0") == "1"
     debug_scale_iters_str    = get(ENV, "NNMM_DEBUG_SCALE_ITERS", "5")
@@ -72,11 +68,11 @@ function nnmm_MCMC_BayesianAlphabet(mme1,df1,mme2,df2)
     debug_invariants_iters_parsed = tryparse(Int, debug_invariants_iters_str)
     debug_invariants_iters        = debug_invariants_iters_parsed === nothing ? 5 : debug_invariants_iters_parsed
 
-    # Deterministic per-thread RNGs (used by threaded marker samplers) when a seed is provided.
-    thread_rngs = nothing
-    if mme1.MCMCinfo.seed !== false
-        thread_rngs = [Random.MersenneTwister(mme1.MCMCinfo.seed + tid) for tid in 1:Threads.nthreads()]
-    end
+    # Persistent streams for each (layer, marker class, destination), allocated
+    # serially. Scheduling and the number of worker threads do not select RNGs.
+    stream_source = Random.MersenneTwister(resolve_nnmm_seed(mme1.MCMCinfo.seed))
+    marker_rngs1 = mme1.M == 0 ? [] : [destination_rngs(Mi.ntraits; rng=stream_source) for Mi in mme1.M]
+    marker_rngs2 = mme2.M == 0 ? [] : [destination_rngs(Mi.ntraits; rng=stream_source) for Mi in mme2.M]
 
     # Exclude "prediction-only" individuals from ALL parameter-updating steps.
     #
@@ -224,18 +220,7 @@ function nnmm_MCMC_BayesianAlphabet(mme1,df1,mme2,df2)
             if Mi.method=="BayesB" #α=β.*δ
                 Mi.G.val        = fill(Mi.G.val,Mi.nMarkers) #a scalar in BayesC but a vector in BayeB
             end
-            if Mi.method=="BayesL"         #in the MTBayesLasso paper
-                if mme1.nModels == 1
-                    Mi.G.val   /= 8           #mme.M.G.val is the scale Matrix, Sigma
-                    Mi.G.scale /= 8
-                    gammaDist  = Gamma(1, 8) #8 is the scale parameter of the Gamma distribution (1/8 is the rate parameter)
-                else
-                    Mi.G.val         /= 4*(Mi.ntraits+1)
-                    Mi.G.scale     /= 4*(Mi.ntraits+1)
-                    gammaDist     = Gamma((Mi.ntraits+1)/2, 8) #8 (1/8): the scale (rate) parameter
-                end
-                Mi.gammaArray = rand(gammaDist,Mi.nMarkers)
-            end
+            Mi.method=="BayesL" && initialize_bayesl!(Mi)
             if Mi.method=="GBLUP"
                 GBLUP_setup(Mi)
             end
@@ -251,7 +236,7 @@ function nnmm_MCMC_BayesianAlphabet(mme1,df1,mme2,df2)
             if is_multi_trait1
                 # if is_mega_trait
                 if Mi.G.constraint==true
-                    Mi.π        = zeros(Mi.ntraits)
+                    Mi.π        = Mi.π isa Real ? fill(Mi.π, Mi.ntraits) : copy(Mi.π)
                     Mi.mean_pi  = zeros(Mi.ntraits)
                     Mi.mean_pi2 = zeros(Mi.ntraits)
                 else
@@ -403,18 +388,7 @@ function nnmm_MCMC_BayesianAlphabet(mme1,df1,mme2,df2)
             if Mi.method=="BayesB" #α=β.*δ
                 Mi.G.val        = fill(Mi.G.val,Mi.nMarkers) #a scalar in BayesC but a vector in BayeB
             end
-            if Mi.method=="BayesL"         #in the MTBayesLasso paper
-                if mme2.nModels == 1
-                    Mi.G.val   /= 8           #mme.M.G.val is the scale Matrix, Sigma
-                    Mi.G.scale /= 8
-                    gammaDist  = Gamma(1, 8) #8 is the scale parameter of the Gamma distribution (1/8 is the rate parameter)
-                else
-                    Mi.G.val         /= 4*(Mi.ntraits+1)
-                    Mi.G.scale     /= 4*(Mi.ntraits+1)
-                    gammaDist     = Gamma((Mi.ntraits+1)/2, 8) #8 (1/8): the scale (rate) parameter
-                end
-                Mi.gammaArray = rand(gammaDist,Mi.nMarkers)
-            end
+            Mi.method=="BayesL" && initialize_bayesl!(Mi)
             if Mi.method=="GBLUP"
                 GBLUP_setup(Mi)
             end
@@ -430,7 +404,7 @@ function nnmm_MCMC_BayesianAlphabet(mme1,df1,mme2,df2)
             if is_multi_trait2
                 # if is_mega_trait
                 if Mi.G.constraint==true
-                    Mi.π        = zeros(Mi.ntraits)
+                    Mi.π        = Mi.π isa Real ? fill(Mi.π, Mi.ntraits) : copy(Mi.π)
                     Mi.mean_pi  = zeros(Mi.ntraits)
                     Mi.mean_pi2 = zeros(Mi.ntraits)
                 else
@@ -525,6 +499,8 @@ function nnmm_MCMC_BayesianAlphabet(mme1,df1,mme2,df2)
         Z_output_from_obs = map(mme1.MCMCinfo.double_precision ? Float64 : Float32, Z_output_from_obs)
     end
 
+    output_design_y = mme2.output_ID == false ? nothing :
+        hcat([mme2.output_X[t.trmStr] for t in mme2.modelTerms]...)
     @showprogress "running MCMC ..." for iter=1:chain_length
         
         #1->2
@@ -570,7 +546,7 @@ function nnmm_MCMC_BayesianAlphabet(mme1,df1,mme2,df2)
                     locus_effect_variances = (Mi.method == "BayesC" ? fill(Mi.G.val,Mi.nMarkers) : Mi.G.val)
 	                    if is_multi_trait1 && !is_nnbayes_partial
 	                        if Mi.G.constraint==true
-	                            megaBayesABC!(Mi, wArray1, mme1.R.val, locus_effect_variances; rngs=thread_rngs)
+	                            megaBayesABC!(Mi, wArray1, mme1.R.val, locus_effect_variances; rngs=marker_rngs1[i])
 	                        else
 	                            MTBayesABC!(Mi,wArray1,mme1.R.val,locus_effect_variances,mme1.nModels)
 	                        end
@@ -582,7 +558,7 @@ function nnmm_MCMC_BayesianAlphabet(mme1,df1,mme2,df2)
                 elseif Mi.method =="RR-BLUP"
 	                    if is_multi_trait1 && !is_nnbayes_partial
 	                        if Mi.G.constraint==true
-	                            megaBayesC0!(Mi, wArray1, mme1.R.val; rngs=thread_rngs)
+	                            megaBayesC0!(Mi, wArray1, mme1.R.val; rngs=marker_rngs1[i])
 	                        else
 	                            MTBayesC0!(Mi,wArray1,mme1.R.val)
 	                        end
@@ -595,19 +571,19 @@ function nnmm_MCMC_BayesianAlphabet(mme1,df1,mme2,df2)
 	                    if is_multi_trait1 && !is_nnbayes_partial
 	                        #problem with sampleGammaArray
 	                        if Mi.G.constraint==true
-	                            megaBayesL!(Mi, wArray1, mme1.R.val; rngs=thread_rngs)
+	                            megaBayesL!(Mi, wArray1, mme1.R.val; rngs=marker_rngs1[i])
 	                        else
 	                            MTBayesL!(Mi,wArray1,mme1.R.val)
 	                        end
                     elseif is_nnbayes_partial
-                        BayesC0!(Mi,wArray1[i],mme1.R.val[i,i])
+                        BayesL!(Mi,wArray1[i],mme1.R.val[i,i])
                     else
                         BayesL!(Mi,ycorr1,mme1.R.val)
                     end
                 elseif Mi.method == "GBLUP"
 	                    if is_multi_trait1 && !is_nnbayes_partial
 	                        if Mi.G.constraint==true
-	                            megaGBLUP!(Mi, wArray1, mme1.R.val, invweights1; rngs=thread_rngs)
+	                            megaGBLUP!(Mi, wArray1, mme1.R.val, invweights1; rngs=marker_rngs1[i])
 	                        else
 	                            MTGBLUP!(Mi,wArray1,ycorr1,mme1.R.val,invweights1)
 	                        end
@@ -634,6 +610,7 @@ function nnmm_MCMC_BayesianAlphabet(mme1,df1,mme2,df2)
                 ########################################################################
                 # Variance of Marker Effects
                 ########################################################################
+                Mi.method == "BayesL" && sampleGammaArray!(Mi.gammaArray, Mi.α, Mi.G.val)
                 if Mi.G.estimate_variance == true #methd specific estimate_variance
                     sample_marker_effect_variance(Mi)
                     if mme1.MCMCinfo.double_precision == false && Mi.method != "BayesB"
@@ -745,103 +722,59 @@ function nnmm_MCMC_BayesianAlphabet(mme1,df1,mme2,df2)
             incomplete_with_yobs = incomplete_omics .& has_yobs
             incomplete_no_yobs   = incomplete_omics .& .!has_yobs
 
-	            if any(incomplete_with_yobs)
-	                if mme1.is_activation_fcn == true #Neural Network with activation function (incl. linear)
-		                    if is_linear_activation
-		                        # Linear activation => exact Gaussian conditional for *missing* entries, conditional on observed entries.
-		                        #
-		                        # Compute y_centered = y - Xb - (genotype-skip effects) in the full middle-layer (mme1) order.
-		                        # We subtract genotype-skip terms here so the latent-trait conditional uses only the omics→y mapping.
-		                        y_centered_train = vec(Matrix(mme2.ySparse) - mme2.X * mme2.sol)
-		                        if mme2.M != 0 && length(mme2.M) > 1
-		                            for Mi in mme2.M
-		                                if Mi isa Genotypes
-		                                    y_centered_train .-= Mi.genotypes * Mi.α[1]
-		                                end
-		                            end
-		                        end
-		                        y_centered_all = Z_yobs_from_omics' * y_centered_train
-		                        if Z_obs_from_layer2_omics !== nothing
-		                            y_centered_all = Z_obs_from_layer2_omics * y_centered_all
-		                        end
-	                        inc_idx = findall(incomplete_with_yobs)
-	                        sample_missing_latent_traits_linear_gaussian!(
-	                            view(ylats_old, inc_idx, :),
-	                            view(μ_ylats, inc_idx, :),
-	                            y_centered_all[inc_idx],
-	                            mme1.weights_NN,
-	                            mme1.R.val,
-	                            σ2_yobs,
-	                            mme1.missingPattern[inc_idx, :],
-	                        )
-	                    else
-	                        # Step 1. sample latent traits for incomplete inds with observed yobs via HMC.
-	                        #
-	                        # Map ycorr2 (2->3 residuals, in mme2.obsID order) back to the
-	                        # full omics/individual order so it aligns with `ylats_old` and `yobs`.
-	                        ycorr_yobs_all = Z_yobs_from_omics' * ycorr2
-	                        if Z_obs_from_layer2_omics !== nothing
-	                            ycorr_yobs_all = Z_obs_from_layer2_omics * ycorr_yobs_all
-	                        end
-	                        ycorr_yobs = ycorr_yobs_all[incomplete_with_yobs]
-
-	                        ylats_new = hmc_one_iteration_masked(10, 0.1,
-	                                                            ylats_old[incomplete_with_yobs, :],
-	                                                            yobs[incomplete_with_yobs],
-	                                                            mme1.weights_NN, mme1.R.val, σ2_yobs,
-	                                                            ycorr_reshape[incomplete_with_yobs, :],
-	                                                            nonlinear_function,
-	                                                            ycorr_yobs,
-	                                                            mme1.missingPattern[incomplete_with_yobs, :])
-
-	                        if any(x -> !isfinite(x), ylats_new)
-	                            @warn "NNMM: non-finite latent trait draw; keeping previous values for this iteration" iter=iter
-	                        else
-	                            ylats_old[incomplete_with_yobs, :] = ylats_new
-	                        end
-	                    end
-                else  # user-defined function, MH (phenotype likelihood only)
-                    ylats_old_inc = ylats_old[incomplete_with_yobs, :]
-                    μ_ylats_inc   = μ_ylats[incomplete_with_yobs, :]
-                    yobs_inc      = yobs[incomplete_with_yobs]
-                    ninc          = size(ylats_old_inc, 1)
-
-	                    T = eltype(μ_ylats_inc)
-	                    # Propose only missing entries; keep observed omics fixed.
-	                    observed_mask_inc = mme1.missingPattern[incomplete_with_yobs, :]
-	                    missing_mask_inc = .!observed_mask_inc
-	                    candidates = copy(ylats_old_inc)
-	                    if mme1.R.val isa Number
-	                        draws = μ_ylats_inc .+ randn(T, ninc, ntraits) .* sqrt(T(mme1.R.val))
-	                    elseif mme1.R.val isa Diagonal
-	                        sds = sqrt.(diag(mme1.R.val))
-	                        draws = μ_ylats_inc .+ randn(T, ninc, ntraits) .* reshape(T.(sds), 1, :)
-	                    else
-	                        L = cholesky(Symmetric(mme1.R.val)).L
-	                        draws = μ_ylats_inc .+ randn(T, ninc, ntraits) * L'
-	                    end
-	                    candidates[missing_mask_inc] .= draws[missing_mask_inc]
-
-                    if nonlinear_function == "Neural Network (MH)"
-                        error("not supported for now")
-                    else # user-defined non-linear function
-                        μ_yobs_candidate = nonlinear_function.(Tuple([view(candidates, :, i) for i in 1:ntraits])...)
-                        μ_yobs_current   = nonlinear_function.(Tuple([view(ylats_old_inc, :, i) for i in 1:ntraits])...)
+            if any(incomplete_with_yobs)
+                if is_linear_activation
+                    # Linear activation => exact Gaussian conditional for *missing* entries, conditional on observed entries.
+                    #
+                    # Compute y_centered = y - Xb - (genotype-skip effects) in the full middle-layer (mme1) order.
+                    # We subtract genotype-skip terms here so the latent-trait conditional uses only the omics→y mapping.
+                    y_centered_train = vec(Matrix(mme2.ySparse) - mme2.X * mme2.sol)
+                    if mme2.M != 0 && length(mme2.M) > 1
+                        for Mi in mme2.M
+                            if Mi isa Genotypes
+                                y_centered_train .-= Mi.genotypes * Mi.α[1]
+                            end
+                        end
                     end
-                    llh_current   = -0.5 * (yobs_inc .- μ_yobs_current).^2 / σ2_yobs
-                    llh_candidate = -0.5 * (yobs_inc .- μ_yobs_candidate).^2 / σ2_yobs
-                    mhRatio       = exp.(llh_candidate - llh_current)
-                    updateus      = rand(ninc) .< mhRatio
-                    ylats_new     = candidates .* updateus + ylats_old_inc .* (.!updateus)
-
-                    # Update latent traits with sampled values.
+                    y_centered_all = Z_yobs_from_omics' * y_centered_train
+                    if Z_obs_from_layer2_omics !== nothing
+                        y_centered_all = Z_obs_from_layer2_omics * y_centered_all
+                    end
+                    inc_idx = findall(incomplete_with_yobs)
+                    sample_missing_latent_traits_linear_gaussian!(
+                        view(ylats_old, inc_idx, :),
+                        view(μ_ylats, inc_idx, :),
+                        y_centered_all[inc_idx],
+                        mme1.weights_NN,
+                        mme1.R.val,
+                        σ2_yobs,
+                        mme1.missingPattern[inc_idx, :],
+                    )
+                else
+                    # Step 1. sample latent traits for incomplete inds with observed yobs via HMC.
+                    #
+                    # Map ycorr2 (2->3 residuals, in mme2.obsID order) back to the
+                    # full omics/individual order so it aligns with `ylats_old` and `yobs`.
+                    ycorr_yobs_all = Z_yobs_from_omics' * ycorr2
+                    if Z_obs_from_layer2_omics !== nothing
+                        ycorr_yobs_all = Z_obs_from_layer2_omics * ycorr_yobs_all
+                    end
+                    ycorr_yobs = ycorr_yobs_all[incomplete_with_yobs]
+                    ylats_new = hmc_one_iteration_masked(10, 0.1,
+                        ylats_old[incomplete_with_yobs, :],
+                        yobs[incomplete_with_yobs],
+                        mme1.weights_NN, mme1.R.val, σ2_yobs,
+                        ycorr_reshape[incomplete_with_yobs, :],
+                        nonlinear_function,
+                        ycorr_yobs,
+                        mme1.missingPattern[incomplete_with_yobs, :])
                     if any(x -> !isfinite(x), ylats_new)
                         @warn "NNMM: non-finite latent trait draw; keeping previous values for this iteration" iter=iter
                     else
                         ylats_old[incomplete_with_yobs, :] = ylats_new
                     end
                 end
-	            end
+            end
 
             # For incomplete inds without yobs, sample from the 1->2 conditional normal model only.
             if any(incomplete_no_yobs)
@@ -949,7 +882,7 @@ function nnmm_MCMC_BayesianAlphabet(mme1,df1,mme2,df2)
                     locus_effect_variances = (Mi.method == "BayesC" ? fill(Mi.G.val,Mi.nMarkers) : Mi.G.val)
 	                    if is_multi_trait2
 	                        if Mi.G.constraint==true
-	                            megaBayesABC!(Mi, wArray2, mme2.R.val, locus_effect_variances; rngs=thread_rngs)
+	                            megaBayesABC!(Mi, wArray2, mme2.R.val, locus_effect_variances; rngs=marker_rngs2[i])
 	                        else
 	                            MTBayesABC!(Mi,wArray2,mme2.R.val,locus_effect_variances,mme2.nModels)
 	                        end
@@ -959,7 +892,7 @@ function nnmm_MCMC_BayesianAlphabet(mme1,df1,mme2,df2)
                 elseif Mi.method =="RR-BLUP"
 	                    if is_multi_trait2
 	                        if Mi.G.constraint==true
-	                            megaBayesC0!(Mi, wArray2, mme2.R.val; rngs=thread_rngs)
+	                            megaBayesC0!(Mi, wArray2, mme2.R.val; rngs=marker_rngs2[i])
 	                        else
 	                            MTBayesC0!(Mi,wArray2,mme2.R.val)
 	                        end
@@ -970,7 +903,7 @@ function nnmm_MCMC_BayesianAlphabet(mme1,df1,mme2,df2)
 	                    if is_multi_trait2
 	                        #problem with sampleGammaArray
 	                        if Mi.G.constraint==true
-	                            megaBayesL!(Mi, wArray2, mme2.R.val; rngs=thread_rngs)
+	                            megaBayesL!(Mi, wArray2, mme2.R.val; rngs=marker_rngs2[i])
 	                        else
 	                            MTBayesL!(Mi,wArray2,mme2.R.val)
 	                        end
@@ -980,7 +913,7 @@ function nnmm_MCMC_BayesianAlphabet(mme1,df1,mme2,df2)
                 elseif Mi.method == "GBLUP"
 	                    if is_multi_trait2
 	                        if Mi.G.constraint==true
-	                            megaGBLUP!(Mi, wArray2, mme2.R.val, invweights2; rngs=thread_rngs)
+	                            megaGBLUP!(Mi, wArray2, mme2.R.val, invweights2; rngs=marker_rngs2[i])
 	                        else
 	                            MTGBLUP!(Mi,wArray2,ycorr2,mme2.R.val,invweights2)
 	                        end
@@ -1013,6 +946,7 @@ function nnmm_MCMC_BayesianAlphabet(mme1,df1,mme2,df2)
                 ########################################################################
                 # Variance of Marker Effects
                 ########################################################################
+                Mi.method == "BayesL" && sampleGammaArray!(Mi.gammaArray, Mi.α, Mi.G.val)
                 if Mi.G.estimate_variance == true #methd specific estimate_variance
                     sample_marker_effect_variance(Mi)
                     if mme2.MCMCinfo.double_precision == false && Mi.method != "BayesB"
@@ -1162,16 +1096,10 @@ function nnmm_MCMC_BayesianAlphabet(mme1,df1,mme2,df2)
 	        ########################################################################
 	        if iter > burnin && (iter - burnin) % output_prediction_frequency == 0
 	            # Save EPV (Estimated Phenotypic Value) using OBSERVED omics.
-	            # EPV = activation(observed_omics) * weights_NN (+ genotype-skip terms if present)
+	            # EPV = X_y*b_y + activation(current_omics)*W + M*D (includes non-marker random terms).
 	            if mme1.nonlinear_function != false && mme2.M != 0 && length(mme2.M) > 0 && haskey(outfile, "EPV_NonLinear")
 	                observed_omics = middle_matrix_phenotype_order_23()
-	                if mme1.is_activation_fcn == true
-	                    # `aligned_omics_w_phenotype` is already activation-transformed (see align_transformed_omics_with_phenotypes),
-	                    # so do NOT apply the activation function a second time.
-	                    EPV_NN = observed_omics * mme1.weights_NN
-	                else
-	                    EPV_NN = mme1.nonlinear_function.(Tuple([view(observed_omics, :, i) for i in 1:size(observed_omics, 2)])...)
-	                end
+	                EPV_NN = observed_omics * mme1.weights_NN
 	                # Add optional genotype-skip contributions (Layer 1 → Layer 3 direct term).
 	                if length(mme2.M) > 1
 	                    for Mi in mme2.M
@@ -1180,7 +1108,8 @@ function nnmm_MCMC_BayesianAlphabet(mme1,df1,mme2,df2)
 	                        end
 	                    end
 	                end
-	                writedlm(outfile["EPV_NonLinear"], EPV_NN', ',')
+	                EPV_NN .+= vec(mme2.X * mme2.sol)
+                writedlm(outfile["EPV_NonLinear"], EPV_NN', ',')
 	            end
 
 	            # Save EPV on output IDs (includes test individuals even if phenotype is missing).
@@ -1192,12 +1121,7 @@ function nnmm_MCMC_BayesianAlphabet(mme1,df1,mme2,df2)
 	                if Z_output_from_obs !== nothing
 	                    omics_out = Z_output_from_obs * omics_out
 	                end
-	                if mme1.is_activation_fcn == true
-	                    omics_out = nonlinear_function.(omics_out)
-	                    EPV_out = omics_out * mme1.weights_NN
-	                else
-	                    EPV_out = mme1.nonlinear_function.(Tuple([view(omics_out, :, i) for i in 1:size(omics_out, 2)])...)
-	                end
+	                EPV_out = nonlinear_function.(omics_out) * mme1.weights_NN
 	                # Add genotype-skip contributions on output IDs.
 	                if mme2.M != 0 && length(mme2.M) > 1
 	                    n_out = length(mme1.output_ID)
@@ -1213,13 +1137,14 @@ function nnmm_MCMC_BayesianAlphabet(mme1,df1,mme2,df2)
 	                        end
 	                    end
 	                end
-	                writedlm(outfile["EPV_Output_NonLinear"], EPV_out', ',')
+	                EPV_out .+= vec(output_design_y * mme2.sol)
+                writedlm(outfile["EPV_Output_NonLinear"], EPV_out', ',')
 	            end
 	        end
 	        ########################################################################
 	        # 3.3 Printout
 	        ########################################################################
-        if iter%mme1.MCMCinfo.printout_frequency==0 && iter>burnin
+        if mme1.MCMCinfo.printout_frequency > 0 && iter%mme1.MCMCinfo.printout_frequency==0 && iter>burnin
             println("\nPosterior means at iteration: ",iter)
             # Print residual variance in a clean format
             if mme1.R.constraint == true && mme1.nModels > 1
@@ -1248,10 +1173,10 @@ function nnmm_MCMC_BayesianAlphabet(mme1,df1,mme2,df2)
         close(causal_structure_outfile)
       end
     end
-    if methods == "GBLUP"
-        for Mi in mme1.M
+    if mme1.M != 0
+        for Mi in filter(m -> m.method == "GBLUP", mme1.M)
             mv(output_folder*"/MCMC_samples_marker_effects_variances"*"_"*Mi.name*".txt",
-               output_folder*"/MCMC_samples_genetic_variance(REML)"*"_"*Mi.name*".txt")
+               output_folder*"/MCMC_samples_genetic_variance_GBLUP"*"_"*Mi.name*".txt")
         end
     end
 
@@ -1271,15 +1196,23 @@ function nnmm_MCMC_BayesianAlphabet(mme1,df1,mme2,df2)
 
     # Keep the historical unqualified keys (which describe 1->2), and add
     # stage-qualified keys so fixed effects estimated in 2->3 are not lost.
-    output["location parameters 1->2"] = output["location parameters"]
-    output["fixed effects 1->2"] = output["fixed effects"]
-    output["location parameters 2->3"] = output2["location parameters"]
-    output["fixed effects 2->3"] = output2["fixed effects"]
+    for (stage, summaries) in (("1->2", copy(output)), ("2->3", output2)), (key, value) in summaries
+        output[key * " " * stage] = value
+    end
     CSV.write(joinpath(output_folder, "fixed_effects_1_to_2.csv"), output["fixed effects 1->2"])
     CSV.write(joinpath(output_folder, "fixed_effects_2_to_3.csv"), output["fixed effects 2->3"])
     for (key,value) in output2
         if startswith(key, "marker effects ")
             output[key] = value
+        end
+    end
+    if !is_linear_activation
+        for key in collect(keys(output))
+            if startswith(key, "EBV_NonLinear") || startswith(key, "EBV_Indirect_NonLinear")
+                value = pop!(output, key)
+                :EBV in propertynames(value) && rename!(value, :EBV => :Score)
+                output[replace(key, "EBV" => "genotypic_score")] = value
+            end
         end
     end
     return output

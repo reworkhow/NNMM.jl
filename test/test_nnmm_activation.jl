@@ -11,8 +11,7 @@ using Random
     pheno_path = Datasets.dataset("phenotypes_sim.txt", dataset_name="simulated_omics_data")
     
     # Setup test data directory
-    data_dir = joinpath(@__DIR__, "fixtures", "activation")
-    mkpath(data_dir)
+    data_dir = mktempdir()
     
     # Load phenotype data and create test files
     pheno_df = CSV.read(pheno_path, DataFrame)
@@ -62,11 +61,12 @@ using Random
             
             # Verify results
             @test result !== nothing
-            @test haskey(result, "EBV_NonLinear")
+            key = activation == "linear" ? "EBV_NonLinear" : "genotypic_score_NonLinear"
+            @test haskey(result, key)
             
-            ebv_df = result["EBV_NonLinear"]
+            ebv_df = result[key]
             @test nrow(ebv_df) > 3000
-            @test all(!isnan, ebv_df.EBV)
+            @test all(!isnan, activation == "linear" ? ebv_df.EBV : ebv_df.Score)
         end
     end
 
@@ -103,6 +103,4 @@ using Random
         @test ylats_new[:, 2] == ylats_old[:, 2]
     end
     
-    # Cleanup
-    rm(data_dir, recursive=true, force=true)
 end

@@ -30,9 +30,9 @@ Used when `constraint=true` (diagonal covariance), allowing parallel
 sampling across traits.
 """
 function megaBayesABC!(genotypes, wArray, vare, locus_effect_variances; rngs=nothing)
+    streams = sampler_destination_rngs(rngs, length(wArray))
     Threads.@threads for i in 1:length(wArray) #ntraits
-        tid = Threads.threadid()
-        rng = (rngs === nothing || length(rngs) < tid) ? Random.default_rng() : rngs[tid]
+        rng = streams[i]
         BayesABC!(genotypes.mArray, genotypes.mRinvArray, genotypes.mpRinvm,
                   wArray[i], genotypes.α[i], genotypes.β[i], genotypes.δ[i], vare[i,i],
                   [vari[i,i] for vari in locus_effect_variances], genotypes.π[i]; rng=rng)

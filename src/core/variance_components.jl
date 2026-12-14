@@ -149,9 +149,6 @@ function sample_marker_effect_variance(Mi)
         if Mi.method in ["BayesC","BayesL","RR-BLUP","GBLUP"]
             nloci = Mi.method == "BayesC" ? sum(Mi.δ[1]) : Mi.nMarkers
             Mi.G.val  = sample_variance(Mi.α[1], nloci, Mi.G.df, Mi.G.scale, invweights)
-            if Mi.method == "BayesL"
-                sampleGammaArray!(Mi.gammaArray,Mi.α,Mi.G.val) # MH sampler of gammaArray (Appendix C in paper)
-            end
         elseif Mi.method == "BayesB"
             for j=1:Mi.nMarkers
                 Mi.G.val[j] = sample_variance(Mi.β[1][j],1,Mi.G.df, Mi.G.scale)
@@ -161,9 +158,6 @@ function sample_marker_effect_variance(Mi)
         if Mi.method in ["RR-BLUP","BayesC","BayesL","GBLUP"]
             data = (Mi.method == "BayesC" ? Mi.β : Mi.α)
             Mi.G.val =sample_variance(data, Mi.nMarkers, Mi.G.df, Mi.G.scale, invweights, Mi.G.constraint)
-            if Mi.method == "BayesL"
-                sampleGammaArray!(Mi.gammaArray,Mi.α,Mi.G.val) #MH sampler of gammaArray (Appendix C in paper)
-            end
         elseif Mi.method == "BayesB" #potential slowdown (scalar multiplication is used instead of matrices)
             marker_effects_matrix = reduce(hcat,Mi.β)'
             for i = 1:Mi.nMarkers
@@ -174,16 +168,16 @@ function sample_marker_effect_variance(Mi)
     end
 end
 
-function sampleGammaArray!(gammaArray,alphaArray,mmeMG)
+function sampleGammaArray!(gammaArray,alphaArray,mmeMG; rng=Random.default_rng())
     Gi = inv(mmeMG)
     nMarkers = size(gammaArray,1)
     ntraits  = length(alphaArray)
 
     Q  = zeros(nMarkers)
-    ntraits > 1 ? calcMTQ!(Q,nMarkers,ntraits,alphaArray,Gi) : calcSTQ!(Q,nMarkers,alphaArray[1],Gi)
+    Gi isa AbstractMatrix ? calcMTQ!(Q,nMarkers,ntraits,alphaArray,Gi) : calcSTQ!(Q,nMarkers,alphaArray[1],Gi)
     gammaDist = Gamma(0.5,4) # 4 is the scale parameter, which corresponds to a rate parameter of 1/4
-    candidateArray = 1 ./ rand(gammaDist,nMarkers)
-    uniformArray = rand(nMarkers)
+    candidateArray = 1 ./ rand(rng,gammaDist,nMarkers)
+    uniformArray = rand(rng,nMarkers)
     acceptProbArray = exp.(Q ./4 .*(2 ./ gammaArray - candidateArray))
     replace = uniformArray .< acceptProbArray
     gammaArray[replace] = 2 ./ candidateArray[replace]
@@ -200,5 +194,14 @@ function calcMTQ!(Q,nMarkers,ntraits,alphaArray,Gi)
 end
 
 function calcSTQ!(Q,nMarkers,alphaArray,Gi)
-    Q .= alphaArray.^2 ./Gi
+    Q .= alphaArray.^2 .* Gi
+end
+
+bayesl_scale(d) = 4*(d+1)
+function initialize_bayesl!(markers)
+    d = markers.ntraits
+    factor = bayesl_scale(d)
+    markers.G.val /= factor
+    markers.G.scale /= factor
+    markers.gammaArray = rand(Gamma((d+1)/2,8),markers.nMarkers)
 end

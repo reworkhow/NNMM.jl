@@ -49,7 +49,7 @@ function getData(trm::ModelTerm,df::DataFrame,mme::MME) #ModelTerm("1:A*B")
   else                            #for ModelTerm e.g. "1:A*B" (or "1:A")
     myDf = df[!,trm.factors]                        #:A,:B
     if trm.factors[1] in mme.covVec                 #if A is a covariate
-      if !(typeof(df[!,trm.factors[1]][1]) <: Number)
+      if !all(v -> ismissing(v) || v isa Real, df[!,trm.factors[1]])
         error("$(trm.factors[1]) is fitted as a covariate (continuous variables). The data type should be numbers.")
       end
       str = fill(string(trm.factors[1]),nObs)       #["A","A",...]
@@ -63,7 +63,7 @@ function getData(trm::ModelTerm,df::DataFrame,mme::MME) #ModelTerm("1:A*B")
     for i=2:trm.nFactors
       if trm.factors[i] in mme.covVec
         #["A * B","A * B",...] or ["A1 * B","A2 * B",...]
-        if !(typeof(df[!,trm.factors[i]][1]) <: Number)
+        if !all(v -> ismissing(v) || v isa Real, df[!,trm.factors[i]])
           error("$(trm.factors[i]) is fitted as a covariate (continuous variables). The data type should be numbers.")
         end
         str = str .* fill(" * "*string(trm.factors[i]),nObs)
@@ -77,7 +77,7 @@ function getData(trm::ModelTerm,df::DataFrame,mme::MME) #ModelTerm("1:A*B")
   end
   trm.data = str
   val=convert(Array,val)
-  val = coalesce.(val, 0.0) #replace missing with 0.0
+  val = map(v -> ismissing(v) || !isfinite(v) ? 0.0 : v, val) # required values are validated before design construction
   trm.val = ((mme.MCMCinfo == false || mme.MCMCinfo.double_precision) ? Float64.(val) : Float32.(val))
 end
 
@@ -146,6 +146,13 @@ function getX(trm::ModelTerm,mme::MME)
     #create X
     trm.X = sparse(xi,xj,xv,nObs*nModels,trm.nLevels)
     dropzeros!(trm.X)
+    if trm.random_type == "fixed" && trm.factors[1] != :intercept &&
+       all(f -> !(f in mme.covVec), trm.factors) &&
+       any(t -> t.iModel == trm.iModel && t.factors == [:intercept], mme.modelTerms)
+        trm.X = trm.X[:,2:end]
+        trm.names = trm.names[2:end]
+        trm.nLevels -= 1
+    end
     trm.startPos = mme.mmePos
     mme.mmePos  += trm.nLevels
 end
@@ -167,6 +174,10 @@ function getMME(mme::MME, df::DataFrame)
         invweights = 1 ./ convert(Array,df[!,Symbol("weights")])
     else
         invweights = ones(size(df,1))
+    end
+    if mme.nonlinear_function != false && mme.latent_traits != false
+        prediction_only = ismissing.(mme.yobs) .& .!vec(any(mme.missingPattern, dims=2))
+        invweights[prediction_only] .= 0
     end
     mme.invweights = (mme.MCMCinfo == false || mme.MCMCinfo.double_precision ? Float64.(invweights) : Float32.(invweights))
     #Make incidence matrices X for each term
@@ -193,6 +204,9 @@ function getMME(mme::MME, df::DataFrame)
     ySparse = sparse(ii,jj,vv)
 
     #Make lhs and rhs for MME
+    fixed = reduce(vcat, [collect(t.startPos:t.startPos+t.nLevels-1) for t in mme.modelTerms if t.random_type == "fixed"]; init=Int[])
+    isempty(fixed) || rank(Matrix(X[repeat(mme.invweights .> 0, mme.nModels),fixed])) == length(fixed) ||
+        throw(ArgumentError("Fixed-effect design is rank deficient; remove redundant terms"))
     mme.X       = X
     mme.ySparse = ySparse
 
@@ -235,7 +249,7 @@ function getMME(mme::MME, df::DataFrame)
     #No phenotypic data for some levels of a factor in multi-trait analysis
     #e.g., y3:x3:f in https://github.com/reworkhow/NNMM.jl/blob/
     #a6f4595796b70811c0b745af525e7e0a822bb954/src/5.Datasets/data/example/phenotypes.txt
-    for i in size(mme.mmeLhs,1)
+    for i in axes(mme.mmeLhs,1)
       if mme.mmeLhs[i,i] == 0.0
         error("No phenotypic data for ",getNames(mme)[i])
       end

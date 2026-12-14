@@ -29,8 +29,7 @@ using Random
     ped_path = Datasets.dataset("pedigree.txt", dataset_name="simulated_omics_data")
     
     # Setup test data directory
-    data_dir = joinpath(@__DIR__, "fixtures", "nnmm_full")
-    mkpath(data_dir)
+    data_dir = mktempdir()
     
     # Load full phenotype data with true breeding values
     pheno_df = CSV.read(pheno_path, DataFrame)
@@ -174,5 +173,4 @@ using Random
     end
     
     # Cleanup test directory
-    rm(data_dir, recursive=true, force=true)
 end

@@ -42,7 +42,7 @@ mutable struct Layer
     center::Bool
     
     function Layer(;layer_name::String, 
-                    data_path::Union{String, Vector{String}},
+                    data_path::Union{String, Vector{String}}="",
                     separator::Char=',',
                     header::Bool=true, 
                     data=Any[],
@@ -166,6 +166,34 @@ mutable struct Phenotypes
     end
 end
 
+function parse_trait_formulas(formulas, source, target, group_names=String[])
+    isempty(formulas) && throw(ArgumentError("Supply at least one trait formula"))
+    names = String[]
+    predictors = Vector{Vector{String}}()
+    for formula in formulas
+        sides = split(formula, '=')
+        length(sides) == 2 || throw(ArgumentError("Expected trait = terms in '$formula'"))
+        name = strip(first(sides))
+        terms = String.(strip.(split(last(sides), '+')))
+        isempty(name) && throw(ArgumentError("Missing trait name in '$formula'"))
+        name in names && throw(ArgumentError("Duplicate formula for $name"))
+        !any(isempty, terms) && allunique(terms) ||
+            throw(ArgumentError("Empty or repeated term in '$formula'"))
+        if name in group_names && !(source in terms)
+            push!(terms, source)
+        end
+        "intercept" in terms && (source in terms || any(in(terms), group_names)) ||
+            throw(ArgumentError("Each formula must include intercept and $source"))
+        push!(names, name)
+        push!(predictors, terms)
+    end
+    isempty(intersect(names, union(predictors...))) ||
+        throw(ArgumentError("A response cannot also be a predictor"))
+    common = intersect(predictors...)
+    extras = Dict(name => setdiff(terms, common) for (name, terms) in zip(names, predictors))
+    return names, target * " = " * join(common, " + "), extras
+end
+
 """
     Equation
 
@@ -174,8 +202,8 @@ A struct representing an equation connecting layers in NNMM.
 # Fields
 - `from_layer_name`: Source layer name
 - `to_layer_name`: Target layer name
-- `equation`: Model equation string (e.g., "omics = intercept + geno")
-- `traits`: Output trait column names (e.g., ["omic1", "omic2"] or ["trait1"])
+- `equation`: Shared layer equation, or a vector of formulas with one named response on each left side
+- `traits`: Output trait column names, inferred when a vector of formulas is supplied
 - `covariate`: Covariate variable names
 - `random`: Random effect specifications
 - `activation_function`: Activation function - string ("linear", "sigmoid", "tanh", "relu", "leakyrelu") or custom Function
@@ -220,9 +248,11 @@ mutable struct Equation
     # Optional named subsets of middle-layer omics columns for separate 2->3 marker classes
     omics_groups
     
+    trait_fixed_terms::Union{Nothing,Dict{String,Vector{String}}}
+
     function Equation(;from_layer_name::String, 
                       to_layer_name::String, 
-                      equation::String,
+                      equation::Union{String,AbstractVector{<:AbstractString}},
                       traits=false,           # New unified parameter
                       omics_name=false,       # Deprecated alias for traits
                       phenotype_name=false,   # Deprecated alias for traits
@@ -248,6 +278,24 @@ mutable struct Equation
                       class_priors=false,
                       omics_groups=false)
         
+        trait_fixed_terms = nothing
+        if equation isa AbstractVector
+            groups = _normalize_omics_groups(omics_groups)
+            group_names = groups === false ? String[] : collect(keys(groups))
+            names, equation, trait_fixed_terms = parse_trait_formulas(equation, from_layer_name, to_layer_name, group_names)
+            if any(in(group_names), names)
+                expanded = [column => trait_fixed_terms[name] for name in names for column in get(groups,name,[name])]
+                names = first.(expanded)
+                allunique(names) || throw(ArgumentError("Overlapping group response columns"))
+                trait_fixed_terms = Dict(expanded)
+            end
+            for supplied in (traits, omics_name, phenotype_name)
+                supplied === false || supplied == names ||
+                    throw(ArgumentError("Trait names must match the left sides of the formulas in order"))
+            end
+            traits = names
+        end
+
         # Handle deprecated aliases (omics_name, phenotype_name) for backward compatibility
         if traits == false
             if omics_name != false
@@ -265,6 +313,6 @@ mutable struct Equation
             method, Pi, estimatePi,
             G, G_is_marker_variance, df_G, estimate_variance_G, estimate_scale_G, constraint_G,
             R, df_R, estimate_variance_R, estimate_scale_R, constraint_R,
-            class_priors, omics_groups)
+            class_priors, omics_groups, trait_fixed_terms)
     end
 end

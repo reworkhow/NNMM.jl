@@ -31,9 +31,9 @@ function GBLUP_setup(Mi::Genotypes) #for both single-trait and multi-trait analy
 end
 
 function megaGBLUP!(Mi::Genotypes, wArray, vare, Rinv; rngs=nothing)
+    streams = sampler_destination_rngs(rngs, length(wArray))
     Threads.@threads for i in 1:length(wArray) #ntraits
-        tid = Threads.threadid()
-        rng = (rngs === nothing || length(rngs) < tid) ? Random.default_rng() : rngs[tid]
+        rng = streams[i]
         GBLUP!(Mi.genotypes, Mi.α[i], Mi.D, wArray[i], vare[i,i], Mi.G.val[i,i], Rinv, Mi.nObs; rng=rng)
     end
 end
@@ -43,6 +43,14 @@ function GBLUP!(Mi::Genotypes, ycorr, vare, Rinv; rng=Random.default_rng()) #sin
 end
 
 function GBLUP!(genotypes, α, D, ycorr, vare, vara, Rinv, nObs; rng=Random.default_rng())
+    # Zero/heterogeneous observation weights destroy orthogonality in the likelihood.
+    if !all(==(1), Rinv)
+        columns = eachcol(genotypes)
+        weighted = [x .* Rinv for x in columns]
+        BayesL!(columns, weighted, [dot(x,w) for (x,w) in zip(columns,weighted)],
+                ycorr, α, D, vare, vara; rng=rng)
+        return
+    end
     ycorr[:]    = ycorr + genotypes*α #ycor[:] is needed (ycor causes problems)
     lhs         = Rinv .+ vare./(vara*D)
     mean1       = genotypes'*(Rinv.*ycorr)./lhs

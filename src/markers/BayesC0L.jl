@@ -1,7 +1,7 @@
 function megaBayesL!(genotypes, wArray, vare; rngs=nothing)
+    streams = sampler_destination_rngs(rngs, length(wArray))
     Threads.@threads for i in 1:length(wArray) #ntraits
-        tid = Threads.threadid()
-        rng = (rngs === nothing || length(rngs) < tid) ? Random.default_rng() : rngs[tid]
+        rng = streams[i]
         BayesL!(genotypes.mArray,genotypes.mRinvArray,genotypes.mpRinvm,
             wArray[i],genotypes.α[i],genotypes.gammaArray,vare[i,i],genotypes.G.val[i,i]; rng=rng)
     end
@@ -13,9 +13,9 @@ function BayesL!(genotypes, ycorr, vare; rng=Random.default_rng())
 end
 
 function megaBayesC0!(genotypes, wArray, vare; rngs=nothing)
+    streams = sampler_destination_rngs(rngs, length(wArray))
     Threads.@threads for i in 1:length(wArray) #ntraits
-        tid = Threads.threadid()
-        rng = (rngs === nothing || length(rngs) < tid) ? Random.default_rng() : rngs[tid]
+        rng = streams[i]
         BayesL!(genotypes.mArray,genotypes.mRinvArray,genotypes.mpRinvm,
                 wArray[i],genotypes.α[i],[1.0],vare[i,i],genotypes.G.val[i,i]; rng=rng)
     end
@@ -34,7 +34,7 @@ function BayesL!(xArray,xRinvArray,xpRinvx,
     λ        = vRes/vEff
     function get_lambda_function(x)
         f1(x,j,λ)  = λ/x[j]
-        f2(x,j,λ)  = λ
+        f2(x,j,λ)  = λ/only(x)
         length(x)>1 ? f1 : f2
     end
     getlambda = get_lambda_function(gammaArray)

@@ -13,8 +13,7 @@ using LinearAlgebra
     pheno_path = Datasets.dataset("phenotypes_sim.txt", dataset_name="simulated_omics_data")
     
     # Setup test data directory for generated files
-    test_data_dir = joinpath(@__DIR__, "fixtures", "basic")
-    mkpath(test_data_dir)
+    test_data_dir = mktempdir()
     
     @testset "Layer construction" begin
         layer = Layer(
@@ -112,6 +111,4 @@ using LinearAlgebra
         @test size(geno.genotypes, 2) == geno.nMarkers
     end
     
-    # Cleanup
-    rm(test_data_dir, recursive=true, force=true)
 end

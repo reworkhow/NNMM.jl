@@ -2,6 +2,8 @@ using Test
 using NNMM
 
 @testset "NNMM.jl" begin
+    include("test_revision_integral.jl")
+    include("test_review_regressions.jl")
     # Core type tests
     include("test_types.jl")
     
@@ -16,6 +18,11 @@ using NNMM
     
     # NNMM basic workflow tests
     include("test_nnmm_basic.jl")
+    include("test_joint_entry.jl")
+    include("test_random_streams.jl")
+    include("test_joint_groups.jl")
+    include("test_independent_bayesc.jl")
+    include("test_partial_designs.jl")
     
     # NNMM full workflow with pedigree and covariates
     include("test_nnmm_full.jl")

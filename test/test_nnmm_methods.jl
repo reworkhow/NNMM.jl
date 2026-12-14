@@ -11,8 +11,7 @@ using Random
     pheno_path = Datasets.dataset("phenotypes_sim.txt", dataset_name="simulated_omics_data")
     
     # Setup test data directory
-    data_dir = joinpath(@__DIR__, "fixtures", "methods")
-    mkpath(data_dir)
+    data_dir = mktempdir()
     
     # Load phenotype data and create test files
     pheno_df = CSV.read(pheno_path, DataFrame)
@@ -116,6 +115,4 @@ using Random
         @test eq_estimate_pi.Pi == 0.0  # Default Pi when estimatePi=true
     end
     
-    # Cleanup
-    rm(data_dir, recursive=true, force=true)
 end

@@ -8,8 +8,7 @@ using CSV
     geno_path = Datasets.dataset("genotypes_1000snps.txt", dataset_name="simulated_omics_data")
     pheno_path = Datasets.dataset("phenotypes_sim.txt", dataset_name="simulated_omics_data")
     
-    data_dir = joinpath(@__DIR__, "fixtures", "more_methods")
-    mkpath(data_dir)
+    data_dir = mktempdir()
     
     pheno_df = CSV.read(pheno_path, DataFrame)
     
@@ -122,8 +121,6 @@ using CSV
         @test all(!isnan, ebv_df.EBV)
     end
     
-    # Cleanup
-    rm(data_dir, recursive=true, force=true)
 end
 
 @testset "Multi-Omics Analysis" begin
@@ -131,8 +128,7 @@ end
     geno_path = Datasets.dataset("genotypes_1000snps.txt", dataset_name="simulated_omics_data")
     pheno_path = Datasets.dataset("phenotypes_sim.txt", dataset_name="simulated_omics_data")
     
-    data_dir = joinpath(@__DIR__, "fixtures", "multi_omics")
-    mkpath(data_dir)
+    data_dir = mktempdir()
     
     pheno_df = CSV.read(pheno_path, DataFrame)
     
@@ -176,7 +172,5 @@ end
         @test haskey(result, "EBV_NonLinear")
     end
     
-    # Cleanup
-    rm(data_dir, recursive=true, force=true)
 end
 

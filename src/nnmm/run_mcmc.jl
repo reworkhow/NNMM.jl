@@ -1,3 +1,142 @@
+function configure_random_effects!(mme,specs)
+    specs === false && return
+    for spec in specs
+        haskey(spec,:name) || throw(ArgumentError("Random effect needs a name"))
+        ped = haskey(spec,:pedigree)
+        related = haskey(spec,:Vinv)
+        allowed = ped ? (:name,:G,:pedigree) : related ? (:name,:G,:Vinv,:index) : (:name,:G)
+        all(in(allowed),keys(spec)) || throw(ArgumentError("Unknown or conflicting random-effect options"))
+        G = get(spec,:G,false)
+        if ped
+            set_random(mme,spec.name,spec.pedigree,G)
+        elseif related
+            set_random(mme,spec.name,G;Vinv=Matrix{Float64}(spec.Vinv),names=get(spec,:index,String[]))
+        else
+            set_random(mme,spec.name,G)
+        end
+    end
+end
+
+function validate_prior_classes(eq,classes)
+    eq.class_priors === false && return
+    isnothing(eq.class_priors) && return
+    all(in(classes),keys(eq.class_priors)) || throw(ArgumentError("Unknown or unused class_priors class; expected $(classes)"))
+end
+
+function _prior_get(spec, key::Symbol, default)
+    if spec === nothing || spec == false
+        return default
+    end
+    if spec isa NamedTuple
+        return get(spec, key, default)
+    end
+    if spec isa AbstractDict
+        if haskey(spec, key)
+            return spec[key]
+        end
+        skey = String(key)
+        return haskey(spec, skey) ? spec[skey] : default
+    end
+    error("NNMM: class_priors entry must be a NamedTuple or Dict (got $(typeof(spec)))")
+end
+
+function _resolve_marker_prior(eq::Equation, class_name::AbstractString; fallback_class_name=nothing)
+    # Defaults come from Equation fields (backward-compatible).
+    method = eq.method
+    Pi = eq.Pi
+    estimatePi = eq.estimatePi
+    G = eq.G
+    G_is_marker_variance = eq.G_is_marker_variance
+    df_G = eq.df_G
+    estimate_variance_G = eq.estimate_variance_G
+    estimate_scale_G = eq.estimate_scale_G
+    constraint_G = eq.constraint_G
+
+    spec = nothing
+    if eq.class_priors != false && eq.class_priors !== nothing
+        if eq.class_priors isa AbstractDict
+            if haskey(eq.class_priors, class_name)
+                spec = eq.class_priors[class_name]
+            elseif fallback_class_name !== nothing && haskey(eq.class_priors, fallback_class_name)
+                spec = eq.class_priors[fallback_class_name]
+            end
+        else
+            error("NNMM: class_priors must be a Dict (got $(typeof(eq.class_priors)))")
+        end
+    end
+
+    if spec isa Union{NamedTuple,AbstractDict}
+        allowed = (:method, :Pi, :estimatePi, :G, :G_is_marker_variance, :df_G,
+                   :estimate_variance_G, :estimate_scale_G, :constraint_G)
+        all(k -> Symbol(k) in allowed, keys(spec)) || throw(ArgumentError("Unknown class_priors setting"))
+    end
+    method = _prior_get(spec, :method, method)
+    Pi = _prior_get(spec, :Pi, Pi)
+    estimatePi = _prior_get(spec, :estimatePi, estimatePi)
+    G = _prior_get(spec, :G, G)
+    G_is_marker_variance = _prior_get(spec, :G_is_marker_variance, G_is_marker_variance)
+    df_G = _prior_get(spec, :df_G, df_G)
+    estimate_variance_G = _prior_get(spec, :estimate_variance_G, estimate_variance_G)
+    estimate_scale_G = _prior_get(spec, :estimate_scale_G, estimate_scale_G)
+    constraint_G = _prior_get(spec, :constraint_G, constraint_G)
+
+    return (
+        method=method,
+        Pi=Pi,
+        estimatePi=estimatePi,
+        G=G,
+        G_is_marker_variance=G_is_marker_variance,
+        df_G=df_G,
+        estimate_variance_G=estimate_variance_G,
+        estimate_scale_G=estimate_scale_G,
+        constraint_G=constraint_G,
+    )
+end
+
+function _normalize_omics_groups(groups)
+    if groups === false || groups === nothing
+        return false
+    end
+    if !(groups isa AbstractDict)
+        error("NNMM: omics_groups must be a Dict mapping group names to omics column names.")
+    end
+
+    normalized = Dict{String, Vector{String}}()
+    for (group_name, group_traits) in groups
+        name = string(group_name)
+        isempty(strip(name)) && error("NNMM: omics group names cannot be empty.")
+        haskey(normalized, name) && error("NNMM: duplicate omics group name '$name'.")
+
+        traits = if group_traits isa AbstractString
+            [String(group_traits)]
+        elseif group_traits isa AbstractVector
+            string.(collect(group_traits))
+        else
+            error("NNMM: omics group '$name' must map to a vector of column names.")
+        end
+        isempty(traits) && error("NNMM: omics group '$name' cannot be empty.")
+        normalized[name] = traits
+    end
+    return normalized
+end
+
+function _validate_omics_groups(groups, omics_traits)
+    groups === false && return
+
+    omics_trait_set = Set(string.(omics_traits))
+    seen_traits = Set{String}()
+    for (group_name, group_traits) in groups
+        for trait in group_traits
+            trait in omics_trait_set ||
+                error("NNMM: omics group '$group_name' includes '$trait', but it is not listed in the 1->2 traits.")
+            if trait in seen_traits
+                error("NNMM: omics trait '$trait' appears in more than one omics group.")
+            end
+            push!(seen_traits, trait)
+        end
+    end
+end
+
 #=
 ================================================================================
 NNMM - Neural Network Mixed Model
@@ -36,7 +175,7 @@ Run Neural Network Mixed Model (NNMM) analysis.
 - `burnin::Integer=0`: Number of burn-in iterations to discard
 - `output_samples_frequency::Integer`: Save every nth sample (default: auto)
 - `output_prediction_frequency::Integer`: Save every nth prediction sample for EBV/EPV (default: `output_samples_frequency`)
-- `update_priors_frequency::Integer=0`: Update prior parameters every n iterations
+- `update_priors_frequency::Integer=0`: Reserved; nonzero values are rejected.
 
 ## Output Settings
 - `outputEBV=true`: Output estimated breeding values
@@ -44,12 +183,13 @@ Run Neural Network Mixed Model (NNMM) analysis.
 - `output_folder="nnmm_results"`: Directory for output files
 
 ## Computational Settings
-- `seed=false`: Random seed for reproducibility
+- `seed=false`: Fresh random seed, saved in `seed.txt`; pass a nonnegative integer to repeat a run
 - `double_precision=false`: Use Float64 instead of Float32
-- `big_memory=false`: Enable memory-intensive optimizations
+- `big_memory=false`: Reserved; true is rejected.
+- `engine=:auto`: Legacy single trait or joint multitrait; use `:joint` for the same engine with either dimension.
 
 # Returns
-A dictionary containing:
+With the joint engine, an `NNMMMultitrait.NNMMChain`. With the legacy single engine, a dictionary containing:
 - Posterior means for all parameters
 - MCMC samples (saved to files)
 - EBV estimates
@@ -57,15 +197,15 @@ A dictionary containing:
 # Example
 ```julia
 # Define layers
-layer1 = Layer(name="geno", file="genotypes.csv")
-layer2 = Layer(name="omics", file="omics.csv")
-layer3 = Layer(name="pheno", file="phenotypes.csv")
+layer1 = Layer(layer_name="geno", data_path="genotypes.csv")
+layer2 = Layer(layer_name="omics", data_path="omics.csv")
+layer3 = Layer(layer_name="pheno", data_path="phenotypes.csv")
 
 # Define equations
-eq1 = Equation("omics = intercept + geno", 
-               method="BayesC", omics_name=["o1","o2"])
-eq2 = Equation("pheno = intercept + omics", 
-               activation_function=tanh, phenotype_name=["y"])
+eq1 = Equation(from_layer_name="geno", to_layer_name="omics",
+               equation="omics = intercept + geno", method="BayesC", traits=["o1","o2"])
+eq2 = Equation(from_layer_name="omics", to_layer_name="pheno",
+               equation="pheno = intercept + omics", activation_function="tanh", traits=["y"])
 
 # Run analysis
 results = runNNMM([layer1, layer2, layer3], [eq1, eq2],
@@ -74,37 +214,70 @@ results = runNNMM([layer1, layer2, layer3], [eq1, eq2],
 
 See also: [`Layer`](@ref), [`Equation`](@ref), [`describe`](@ref)
 """
-function runNNMM(layers, equations;
-                 #MCMC
-                 chain_length::Integer             = 100,
-                 burnin::Integer                   = 0,
-                 output_samples_frequency::Integer = chain_length>1000 ? div(chain_length,1000) : 1,
-                 output_prediction_frequency::Integer = output_samples_frequency,
-                 update_priors_frequency::Integer  = 0,
-                 #Genomic Prediction
-                 outputEBV                       = true,
-                 output_heritability             = true,
-                 prediction_equation             = false,
-                #MISC
-                seed                            = false,
-                printout_model_info             = true,
-                printout_frequency              = chain_length+1,
-                big_memory                      = false,
-                double_precision                = false,
-                #MCMC samples (defaut to marker effects and hyperparametes (variance componets))
-                output_folder                     = "nnmm_results",
-                output_samples_for_all_parameters = false)
+function runNNMM(layers, equations; chain_length::Integer=100, burnin::Integer=0,
+                 output_samples_frequency::Integer=max(1, div(chain_length,1000)),
+                 seed=false, output_folder="nnmm_results", double_precision=false, engine=:auto, kwargs...)
+    equations = deepcopy(equations)
+    for eq in equations
+        eq.activation_function == "lineal" && (eq.activation_function = "linear")
+    end
+    engine in (:auto, :single, :joint) || throw(ArgumentError("engine must be :auto, :single or :joint"))
+    length(layers) == 3 && length(equations) == 2 || throw(ArgumentError("Three layers and two equations required"))
+    all(x -> !(x isa Bool), (chain_length, burnin, output_samples_frequency)) &&
+    0 <= burnin < chain_length && 0 < output_samples_frequency <= chain_length-burnin ||
+        throw(ArgumentError("The chain must retain at least one posterior sample"))
+    equations[1].activation_function in ("linear", "lineal") || throw(ArgumentError("First equation must be linear"))
+    for (key, default) in ((:update_priors_frequency, 0), (:big_memory, false), (:output_samples_for_all_parameters, false))
+        get(kwargs, key, default) == default || throw(ArgumentError("$key is not implemented"))
+    end
+    frequency = get(kwargs, :output_prediction_frequency, output_samples_frequency)
+    frequency isa Integer && !(frequency isa Bool) && 0 < frequency <= chain_length-burnin || throw(ArgumentError("No posterior prediction samples would be saved"))
+    get(kwargs, :printout_frequency, 0) >= 0 || throw(ArgumentError("printout_frequency must be nonnegative"))
+    seed = resolve_nnmm_seed(seed)
+    base_folder = output_folder
+    for i in Iterators.countfrom(1)
+        ispath(output_folder) || break
+        output_folder = string(base_folder, i)
+    end
+    mkdir(output_folder)
+    record_nnmm_seed(output_folder, seed)
+
+    engine === :single && length(equations[2].traits) > 1 && throw(ArgumentError("Use engine=:joint for multiple final traits"))
+    if engine === :joint || length(equations[2].traits) > 1
+        frequency == output_samples_frequency || throw(ArgumentError("Joint prediction uses output_samples_frequency"))
+        kwargs = (; (k=>v for (k,v) in pairs(kwargs) if !(k in
+            (:update_priors_frequency, :big_memory, :output_samples_for_all_parameters, :output_prediction_frequency)))...)
+        terms = equations[2].trait_fixed_terms
+        if !isnothing(terms)
+            haskey(kwargs, :fixed_effects_by_trait) && throw(ArgumentError("Specify fixed effects in the trait formulas only"))
+            kwargs = (; kwargs..., fixed_effects_by_trait=terms)
+        end
+        return sample_joint_posterior(layers, equations; chain_length, burnin, output_samples_frequency,
+                                     seed, output_folder, double_precision, kwargs...)
+    end
+
+    joint_only = (:center_z, :scale_z, :center_y, :scale_y, :standardize_markers, :bayesc,
+                  :fixed_effects_by_trait, :random_z, :random_y, :response_types,
+                  :hmc, :fixed_precision, :thresholds, :lower, :upper)
+    any(k -> k in keys(kwargs), joint_only) && throw(ArgumentError("These controls require engine=:joint, also available for one final trait"))
+
+    function single_options(; output_prediction_frequency::Integer=output_samples_frequency,
+                            update_priors_frequency::Integer=0, outputEBV=true,
+                            output_heritability=true, prediction_equation=false, printout_model_info=true,
+                            printout_frequency=chain_length+1, big_memory=false, output_samples_for_all_parameters=false)
+        (; output_prediction_frequency, update_priors_frequency, outputEBV, output_heritability,
+           prediction_equation, printout_model_info, printout_frequency, big_memory, output_samples_for_all_parameters)
+    end
+    (; output_prediction_frequency, update_priors_frequency, outputEBV, output_heritability,
+       prediction_equation, printout_model_info, printout_frequency, big_memory, output_samples_for_all_parameters) = single_options(; kwargs...)
+
+    # Seed the calling task before any initialization; worker samplers have
+    # their own destination streams and never seed or use a thread-indexed RNG.
+    Random.seed!(seed)
 
     ############################################################################
     # Create output folder at the start (so all diagnostic files go here)
     ############################################################################
-    myfolder,folderi = output_folder, 1
-    while ispath(output_folder)
-        printstyled("The folder $output_folder already exists.\n",bold=false,color=:red)
-        output_folder = myfolder*string(folderi)
-        folderi += 1
-    end
-    mkdir(output_folder)
     printstyled("The folder $output_folder is created to save results.\n",bold=false,color=:green)
 
     ############################################################################
@@ -126,207 +299,8 @@ function runNNMM(layers, equations;
         return terms
     end
 
-    function _prior_get(spec, key::Symbol, default)
-        if spec === nothing || spec == false
-            return default
-        end
-        if spec isa NamedTuple
-            return get(spec, key, default)
-        end
-        if spec isa AbstractDict
-            if haskey(spec, key)
-                return spec[key]
-            end
-            skey = String(key)
-            return haskey(spec, skey) ? spec[skey] : default
-        end
-        error("NNMM: class_priors entry must be a NamedTuple or Dict (got $(typeof(spec)))")
-    end
-
-    function _resolve_marker_prior(eq::Equation, class_name::AbstractString; fallback_class_name=nothing)
-        # Defaults come from Equation fields (backward-compatible).
-        method = eq.method
-        Pi = eq.Pi
-        estimatePi = eq.estimatePi
-        G = eq.G
-        G_is_marker_variance = eq.G_is_marker_variance
-        df_G = eq.df_G
-        estimate_variance_G = eq.estimate_variance_G
-        estimate_scale_G = eq.estimate_scale_G
-        constraint_G = eq.constraint_G
-
-        spec = nothing
-        if eq.class_priors != false && eq.class_priors !== nothing
-            if eq.class_priors isa AbstractDict
-                if haskey(eq.class_priors, class_name)
-                    spec = eq.class_priors[class_name]
-                elseif fallback_class_name !== nothing && haskey(eq.class_priors, fallback_class_name)
-                    spec = eq.class_priors[fallback_class_name]
-                end
-            else
-                error("NNMM: class_priors must be a Dict (got $(typeof(eq.class_priors)))")
-            end
-        end
-
-        method = _prior_get(spec, :method, method)
-        Pi = _prior_get(spec, :Pi, Pi)
-        estimatePi = _prior_get(spec, :estimatePi, estimatePi)
-        G = _prior_get(spec, :G, G)
-        G_is_marker_variance = _prior_get(spec, :G_is_marker_variance, G_is_marker_variance)
-        df_G = _prior_get(spec, :df_G, df_G)
-        estimate_variance_G = _prior_get(spec, :estimate_variance_G, estimate_variance_G)
-        estimate_scale_G = _prior_get(spec, :estimate_scale_G, estimate_scale_G)
-        constraint_G = _prior_get(spec, :constraint_G, constraint_G)
-
-        return (
-            method=method,
-            Pi=Pi,
-            estimatePi=estimatePi,
-            G=G,
-            G_is_marker_variance=G_is_marker_variance,
-            df_G=df_G,
-            estimate_variance_G=estimate_variance_G,
-            estimate_scale_G=estimate_scale_G,
-            constraint_G=constraint_G,
-        )
-    end
-
-    function _normalize_omics_groups(groups)
-        if groups === false || groups === nothing
-            return false
-        end
-        if !(groups isa AbstractDict)
-            error("NNMM: omics_groups must be a Dict mapping group names to omics column names.")
-        end
-
-        normalized = Dict{String, Vector{String}}()
-        for (group_name, group_traits) in groups
-            name = string(group_name)
-            isempty(strip(name)) && error("NNMM: omics group names cannot be empty.")
-            haskey(normalized, name) && error("NNMM: duplicate omics group name '$name'.")
-
-            traits = if group_traits isa AbstractString
-                [String(group_traits)]
-            elseif group_traits isa AbstractVector
-                string.(collect(group_traits))
-            else
-                error("NNMM: omics group '$name' must map to a vector of column names.")
-            end
-            isempty(traits) && error("NNMM: omics group '$name' cannot be empty.")
-            normalized[name] = traits
-        end
-        return normalized
-    end
-
-    function _validate_omics_groups(groups, omics_traits)
-        groups === false && return
-
-        omics_trait_set = Set(string.(omics_traits))
-        seen_traits = Set{String}()
-        for (group_name, group_traits) in groups
-            for trait in group_traits
-                trait in omics_trait_set ||
-                    error("NNMM: omics group '$group_name' includes '$trait', but it is not listed in the 1->2 traits.")
-                if trait in seen_traits
-                    error("NNMM: omics trait '$trait' appears in more than one omics group.")
-                end
-                push!(seen_traits, trait)
-            end
-        end
-    end
-
     ############################################################################
-    # Step1. read genotypes in layer 1
-    #  note: need to read genotypes here because "method" is defined in equations
-    ############################################################################
-    if layers[1].data != [] #not empty, user should re-run layers function to reset data stored in layer 1
-        error("There is data already stored in layer 1, please re-run the code to reset layers.")
-    end
-
-    printstyled("********************************************************** \n",bold=false,color=:green)
-    printstyled("Start reading genotypes.......\n",bold=false,color=:green)
-    #arguments for data
-    file_paths = layers[1].data_path #file is a string for full connected; or a vector of strings for partial connected   
-    #full connected, make it a vector of 1 element
-    if typeof(file_paths) == String
-        file_paths=[file_paths]
-    end
-    separator = layers[1].separator
-    header = layers[1].header
-    quality_control = layers[1].quality_control
-    MAF=layers[1].MAF
-    missing_value=layers[1].missing_value
-    center = layers[1].center
-    
-    #arguments for equations for 1->2 layer
-    G    = equations[1].G
-    method = equations[1].method
-    Pi = equations[1].Pi
-    estimatePi = equations[1].estimatePi
-    
-    G_is_marker_variance = equations[1].G_is_marker_variance
-    df_G = equations[1].df_G
-    estimate_variance_G = equations[1].estimate_variance_G
-    estimate_scale_G = equations[1].estimate_scale_G
-    constraint_G = equations[1].constraint_G #by default is true
-    if constraint_G != true
-        error("please set constraint=true from 1->2 layer for multiple single-trait analysis.")
-    end
-    starting_value = equations[1].starting_value
-    if starting_value != false
-        error("user-defined starting value is not supported from 1->2 layer.")
-    end
-    
-    #partial connected if multiple genotype files are provided
-    is_fully_connected_12 = true #_12 means from 1st layer to 2nd layer
-    is_nnbayes_partial = false
-    if length(file_paths) > 1
-        equations[1].partial_connect_structure = true
-        is_fully_connected_12 = false
-        is_nnbayes_partial = true
-        printstyled("Partial connected neural network is used from 1->2 layer for multiple genotype files.\n",bold=false,color=:green)
-    end
-    
-    genotype_name_list = []
-    for i in 1:length(file_paths)
-        file_path = file_paths[i]
-        println()
-        printstyled("Reading $(i)th genotypes from $file_path \n",bold=false,color=:green)
-        # geno is of type "genotypes"
-        geno = nnmm_get_genotypes(file_path, G;
-                            ## method:
-                            method = method, Pi = Pi, estimatePi = estimatePi, 
-                            ## variance:
-                            G_is_marker_variance = G_is_marker_variance, df = df_G,
-                            estimate_variance = estimate_variance_G, estimate_scale = estimate_scale_G,
-                            constraint = constraint_G, #for multi-trait only, constraint=true means no genetic covariance among traits
-                            ## format:
-                            separator = separator, header = header, double_precision = double_precision,
-                            ## quality control:
-                            quality_control = quality_control, MAF = MAF, missing_value = missing_value,
-                            ## others:
-                            center = center, starting_value = starting_value,
-                            ## output:
-                            output_folder = output_folder)
-        
-        push!(layers[1].data, geno)
-
-        #set the name of genotypes
-        if is_fully_connected_12
-            layers[1].data[1].name = layers[1].layer_name
-            printstyled("In fully connected network, the name of genotypes (1st layer) is set to $(layers[1].layer_name).\n",bold=false,color=:green)
-        else #partially connected 1->2 layer, set the name of genotypes for each omics
-            layers[1].data[i].name = layers[1].layer_name * string(i) #e.g., "geno1", "geno2", "geno3"
-            printstyled("In partially connected network, the name of $(i)th genotype (1st layer) is set to $(layers[1].data[i].name).\n",bold=false,color=:green)
-        end
-        push!(genotype_name_list, layers[1].data[i].name)
-    end
-
-    printstyled("End reading genotypes.......\n \n",bold=false,color=:green)
-    printstyled("********************************************************** \n",bold=false,color=:green)
-
-    ############################################################################
-    # Step2. read omics in 2nd layer
+    # Read responses first: only observed animals define genotype QC/imputation.
     ############################################################################
     if layers[2].data != [] #not empty, user should re-run layers function to reset data stored in layer 2
         error("There is data already stored in layer 2, please re-run the code to reset layers.")
@@ -404,15 +378,6 @@ function runNNMM(layers, equations;
     
     printstyled("End reading omics.......\n \n",bold=false,color=:green)
 
-    #for partial connected nn, #genotype files must = #omics in the 2nd layer
-    if equations[1].partial_connect_structure == true
-        if length(layers[1].data) != length(omics_name)
-            error("For partial connected 1->2 layer, the number of genotype files must be equal to the number of omics in the 2nd layer.
-                   number of genotype files: $(length(layers[1].data)),
-                   number of omics in the 2nd layer: $(length(omics_name))")
-        end
-    end
-
     ############################################################################
     #Step2.5. read phenotypes
     ############################################################################
@@ -456,6 +421,98 @@ function runNNMM(layers, equations;
 
     printstyled("End reading phenotypes.......\n \n",bold=false,color=:green)
 
+
+    reference_ids = observed_ids((omics.data, pheno), (equations[1].traits, equations[2].traits))
+
+    if layers[1].data != [] #not empty, user should re-run layers function to reset data stored in layer 1
+        error("There is data already stored in layer 1, please re-run the code to reset layers.")
+    end
+
+    printstyled("********************************************************** \n",bold=false,color=:green)
+    printstyled("Start reading genotypes.......\n",bold=false,color=:green)
+    #arguments for data
+    file_paths = layers[1].data_path #file is a string for full connected; or a vector of strings for partial connected   
+    #full connected, make it a vector of 1 element
+    if typeof(file_paths) == String
+        file_paths=[file_paths]
+    end
+    separator = layers[1].separator
+    header = layers[1].header
+    quality_control = layers[1].quality_control
+    MAF=layers[1].MAF
+    missing_value=layers[1].missing_value
+    center = layers[1].center
+    
+    prior_A = _resolve_marker_prior(equations[1], layers[1].layer_name)
+    (;G, method, Pi, estimatePi, G_is_marker_variance, df_G,
+      estimate_variance_G, estimate_scale_G, constraint_G) = prior_A
+    if constraint_G != true
+        error("please set constraint=true from 1->2 layer for multiple single-trait analysis.")
+    end
+    starting_value = equations[1].starting_value
+    if starting_value != false
+        error("user-defined starting value is not supported from 1->2 layer.")
+    end
+    
+    #partial connected if multiple genotype files are provided
+    is_fully_connected_12 = true #_12 means from 1st layer to 2nd layer
+    is_nnbayes_partial = false
+    if length(file_paths) > 1
+        equations[1].partial_connect_structure = true
+        is_fully_connected_12 = false
+        is_nnbayes_partial = true
+        printstyled("Partial connected neural network is used from 1->2 layer for multiple genotype files.\n",bold=false,color=:green)
+    end
+    
+    genotype_name_list = []
+    for i in 1:length(file_paths)
+        file_path = file_paths[i]
+        println()
+        printstyled("Reading $(i)th genotypes from $file_path \n",bold=false,color=:green)
+        # geno is of type "genotypes"
+        geno = nnmm_get_genotypes(file_path, G;
+                            ## method:
+                            method = method, Pi = Pi, estimatePi = estimatePi, 
+                            ## variance:
+                            G_is_marker_variance = G_is_marker_variance, df = df_G,
+                            estimate_variance = estimate_variance_G, estimate_scale = estimate_scale_G,
+                            constraint = constraint_G, #for multi-trait only, constraint=true means no genetic covariance among traits
+                            ## format:
+                            separator = separator, header = header, double_precision = double_precision,
+                            ## quality control:
+                            quality_control = quality_control, MAF = MAF, missing_value = missing_value,
+                            ## others:
+                            center = center, starting_value = starting_value, reference_ids,
+                            ## output:
+                            output_folder = output_folder)
+        
+        push!(layers[1].data, geno)
+
+        #set the name of genotypes
+        if is_fully_connected_12
+            layers[1].data[1].name = layers[1].layer_name
+            printstyled("In fully connected network, the name of genotypes (1st layer) is set to $(layers[1].layer_name).\n",bold=false,color=:green)
+        else #partially connected 1->2 layer, set the name of genotypes for each omics
+            layers[1].data[i].name = layers[1].layer_name * string(i) #e.g., "geno1", "geno2", "geno3"
+            printstyled("In partially connected network, the name of $(i)th genotype (1st layer) is set to $(layers[1].data[i].name).\n",bold=false,color=:green)
+        end
+        push!(genotype_name_list, layers[1].data[i].name)
+    end
+
+    printstyled("End reading genotypes.......\n \n",bold=false,color=:green)
+    printstyled("********************************************************** \n",bold=false,color=:green)
+
+    ############################################################################
+    # Step2. read omics in 2nd layer
+    ############################################################################
+    #for partial connected nn, #genotype files must = #omics in the 2nd layer
+    if equations[1].partial_connect_structure == true
+        if length(layers[1].data) != length(omics_name)
+            error("For partial connected 1->2 layer, the number of genotype files must be equal to the number of omics in the 2nd layer.
+                   number of genotype files: $(length(layers[1].data)),
+                   number of omics in the 2nd layer: $(length(omics_name))")
+        end
+    end
 
     ############################################################################
     #Step3. check input equations
@@ -622,7 +679,8 @@ function runNNMM(layers, equations;
         equation_12 = ""
         _, equ_right = strip.(split(equations[1].equation,"="; limit=2)) # "intercept + x1 + geno" 
         for i in layers[2].data[1].featureID #the name of omics
-            equation_12 = equation_12 * i * "=" * equ_right * ";"
+            extra = isnothing(equations[1].trait_fixed_terms) ? String[] : equations[1].trait_fixed_terms[i]
+            equation_12 *= i * "=" * join([equ_right; extra], " + ") * ";"
         end
     else #partial connected 1->2 layer
         equation_12 = ""
@@ -631,7 +689,8 @@ function runNNMM(layers, equations;
             #in equ_right, replace layer name (e.g., "geno") with the name of the i-th genotype (e.g., "geno1")
             equ_right = replace(equ_right, layers[1].layer_name => layers[1].data[i].name)
             omics_name = layers[2].data[1].featureID[i]
-            equation_12 = equation_12 * omics_name * "=" * equ_right * ";"
+            extra = isnothing(equations[1].trait_fixed_terms) ? String[] : equations[1].trait_fixed_terms[omics_name]
+            equation_12 *= omics_name * "=" * join([equ_right; extra], " + ") * ";"
         end
     end
     equation_12 = equation_12[1:(end-1)] #remove the ";" at the end
@@ -779,36 +838,14 @@ function runNNMM(layers, equations;
     
     mme1.is_fully_connected   = is_fully_connected_12
     mme1.is_activation_fcn    = is_nn_activation_fcn
-    mme1.nonlinear_function   = isa(equations[2].activation_function, Function) ? equations[2].activation_function : nnbayes_activation(equations[2].activation_function)
+    mme1.nonlinear_function   = nnbayes_activation(equations[2].activation_function)
     # mme.yobs_name=mme.lhsVec
     mme1.latent_traits = true
 
     ############################################################################
     # 1->2: set random
     ############################################################################
-    if equations[1].random != false
-        for r in equations[1].random
-            @assert haskey(r, :name) "Each spec must have a :name"
-            name = r.name
-
-            if haskey(r, :pedigree)
-                # pedigree path
-                G = get(r, :G, false)
-                set_random(mme1, name, r.pedigree, G)
-                printstyled("set random term for $(name) with pedigree \n",bold=false,color=:green)
-            elseif haskey(r, :Vinv) 
-                Vinv = Matrix{Float64}(r.Vinv)
-                G = get(r, :G, false)
-                index = get(r, :index, String[])
-                set_random(mme1, name, G; Vinv=Vinv, names=index)
-                printstyled("set random term for $(name) with user-provided relationship matrix (inversed) \n",bold=false,color=:green) 
-            else
-                # simple path
-                set_random(mme1, name)
-                printstyled("set random term for $(name) \n",bold=false,color=:green)
-            end
-        end
-    end
+    configure_random_effects!(mme1, equations[1].random)
 
     ############################################################################
     # 1->2: set covariate
@@ -986,6 +1023,11 @@ function runNNMM(layers, equations;
     R=equations[2].R
     df_R=equations[2].df_R
     estimate_variance_R=equations[2].estimate_variance_R
+    validate_prior_classes(equations[1],[layers[1].layer_name])
+    skip_classes = [chopsuffix(string(g.name),"_skip") for g in genotypes_skip]
+    valid_classes = [layers[2].layer_name; used_omics_groups; skip_classes]
+    isempty(skip_classes) || push!(valid_classes,layers[1].layer_name)
+    validate_prior_classes(equations[2],valid_classes)
     estimate_scale_R=equations[2].estimate_scale_R
     constraint_R=equations[2].constraint_R
     if nModels == 1
@@ -1015,29 +1057,7 @@ function runNNMM(layers, equations;
     ############################################################################
     # 2->3: set random in all models 
     ############################################################################
-    if equations[2].random != false
-        for r in equations[2].random
-            @assert haskey(r, :name) "Each spec must have a :name"
-            name = r.name
-
-            if haskey(r, :pedigree)
-                # pedigree path
-                G = get(r, :G, false)
-                set_random(mme2, name, r.pedigree, G)
-                printstyled("set random term for $(name) with pedigree \n",bold=false,color=:green)
-            elseif haskey(r, :Vinv) 
-                Vinv = Matrix{Float64}(r.Vinv)
-                G = get(r, :G, false)
-                index = get(r, :index, String[])
-                set_random(mme2, name, G; Vinv=Vinv, names=index)
-                printstyled("set random term for $(name) with user-provided relationship matrix (inversed) \n",bold=false,color=:green) 
-            else
-                # simple path
-                set_random(mme2, name)
-                printstyled("set random term for $(name) \n",bold=false,color=:green)
-            end
-        end
-    end
+    configure_random_effects!(mme2, equations[2].random)
 
     ############################################################################
     # 2->3: set covariate in all models 
@@ -1066,19 +1086,6 @@ function runNNMM(layers, equations;
     mme_all[1].yobs_name=equations[2].traits[1] #yobs is phenotype in 3rd layer
 
     
-    ############################################################################
-    # Set a seed in the random number generator
-    ############################################################################
-    if seed !== false
-        Random.seed!(seed)
-        # When using multi-threading, also seed thread-local RNGs deterministically.
-        nThread = Threads.nthreads()
-        if nThread > 1
-            Threads.@threads for tid = 1:nThread
-                Random.seed!(seed + tid)
-            end
-        end
-    end
     ############################################################################
     # Save MCMC argumenets in MCMCinfo
     # (output_folder was created at the start of runNNMM)
@@ -1122,13 +1129,15 @@ function runNNMM(layers, equations;
     errors_args(mme_all[2])       #check errors in function arguments
 
     printstyled("check pedigree genotypes phenotypes \n",bold=false,color=:green)
-    #merge phenotypes with omics data
-    layers[2].data[1].data=leftjoin(layers[2].data[1].data, layers[3].data, on=:ID)
-
-    # Find phenotype rows that have no match in omics
-    unmatched_df2 = antijoin(layers[3].data, layers[2].data[1].data, on=:ID)  # rows in phenotype with no key in omics
-    if nrow(unmatched_df2) > 0
-        @warn "IDs in phenotypes data not matched by omics data" unmatched_df2
+    layers[2].data[1].data = align_layer_tables(layers[1].data[1].obsID,
+                                               layers[2].data[1].data, layers[3].data)
+    # Update every omics class BEFORE either model filters rows by its ID list.
+    for Mi in mme_all[2].M
+        if Mi isa Omics
+            Mi.data = layers[2].data[1].data
+            Mi.obsID = AbstractString[string.(Mi.data.ID)...]
+            Mi.nObs = length(Mi.obsID)
+        end
     end
     #1->2
     layers[2].data[1].data=check_pedigree_genotypes_phenotypes(mme_all[1],layers[2].data[1].data,false) #pedigree = false for none single-step
@@ -1179,7 +1188,7 @@ function runNNMM(layers, equations;
 
     #1->2
     printstyled("1->2 set_default_priors_for_variance_components: \n",bold=false,color=:green)
-    set_default_priors_for_variance_components(mme_all[1],df_whole1)  #check priors (set default priors)
+    set_default_priors_for_variance_components(mme_all[1],df_whole1[in.(df_whole1.ID, Ref(reference_ids)),:])  #check priors (set default priors)
     set_marker_hyperparameters_variances_and_pi(mme_all[1])
     println()
     
@@ -1274,26 +1283,4 @@ function runNNMM(layers, equations;
 
     t=nnmm_MCMC_BayesianAlphabet(mme_all[1],layers[2].data[1].data, mme_all[2], df2) #mme1,df1,mme2,df2
     return t
-
-    ############################################################################
-    # Save output to text files
-    ############################################################################
-    for (key,value) in mme.output
-      CSV.write(output_folder*"/"*replace(key," "=>"_")*".txt",value)
-    end
-
-    if mme.M != 0
-        for Mi in mme.M
-            if Mi.name == "GBLUP"
-                mv("marker_effects_variance_"*Mi.name*".txt","genetic_variance(REML)_"*Mi.name*".txt")
-            end
-        end
-    end
-    printstyled("\n\nThe version of Julia and Platform in use:\n\n",bold=true)
-    versioninfo()
-    printstyled("\n\nThe analysis has finished. Results are saved in the returned ",bold=true)
-    printstyled("variable and text files. MCMC samples are saved in text files.\n\n\n",bold=true)
-
-    return mme.output
-
 end

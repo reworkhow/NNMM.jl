@@ -23,10 +23,10 @@ layer2 = Layer(layer_name="omics", data_path="omics.csv")
 layer3 = Layer(layer_name="pheno", data_path="phenotypes.csv")
 
 # Define equations
-eq1 = Equation("omics = intercept + geno", 
-               method="BayesC", omics_name=["o1","o2"])
-eq2 = Equation("pheno = intercept + omics",
-               activation_function=tanh, phenotype_name=["y"])
+eq1 = Equation(from_layer_name="geno", to_layer_name="omics",
+               equation="omics = intercept + geno", method="BayesC", traits=["o1","o2"])
+eq2 = Equation(from_layer_name="omics", to_layer_name="pheno",
+               equation="pheno = intercept + omics", activation_function="tanh", traits=["y"])
 
 # Run MCMC
 results = runNNMM([layer1, layer2, layer3], [eq1, eq2],
@@ -99,6 +99,7 @@ include("nnmm/types.jl")
 include("nnmm/read_files.jl")
 include("nnmm/hmc.jl")
 include("nnmm/check.jl")
+include("nnmm/random_streams.jl")
 include("nnmm/run_mcmc.jl")
 include("nnmm/mcmc_bayesian.jl")
 
@@ -121,6 +122,10 @@ include("gwas/GWAS.jl")
 # Datasets
 include("datasets/Datasets.jl")
 using .Datasets: dataset
+
+# Joint updates share the package layer and equation types.
+include("nnmm/multivariate.jl")
+include("nnmm/joint.jl")
 
 # =============================================================================
 # Exports - Public API (user-facing)

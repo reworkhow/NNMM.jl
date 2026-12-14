@@ -14,24 +14,20 @@ length(ARGS) == 6 || error("Expected six input arguments")
 geno_file, omics_file, pheno_file, train_file, test_file, results_folder = ARGS
 ispath(results_folder) && error("Results folder already exists: $results_folder")
 
-geno = CSV.read(geno_file, DataFrame)
-omics = CSV.read(omics_file, DataFrame)
-pheno = CSV.read(pheno_file, DataFrame)
-train_ids = string.(CSV.read(train_file, DataFrame).ID)
-test_ids = string.(CSV.read(test_file, DataFrame).ID)
-ids = vcat(train_ids, test_ids)
-
-# Put all three files in exactly the same train-then-test ID order.
-function align_by_id(df, ids)
-    df.ID = string.(df.ID)
-    row = Dict(id => i for (i, id) in enumerate(df.ID))
-    all(id -> haskey(row, id), ids) || error("An ID is missing from an input file")
-    return copy(df[[row[id] for id in ids], :])
+include("train_test_ids.jl")
+train_ids = read_id_file(train_file,"training IDs")
+test_ids = read_id_file(test_file,"test IDs")
+isempty(train_ids) && error("Empty training set")
+isempty(test_ids) && error("Empty test set")
+ids = vcat(train_ids,test_ids)
+allunique(ids) || error("Training and test sets overlap")
+function aligned_table(path)
+    df = read_id_table(path,path)
+    require_ids(df,ids,path)
+    rows_in_id_order(df,ids)
 end
-geno = align_by_id(geno, ids)
-omics = align_by_id(omics, ids)
-pheno = align_by_id(pheno, ids)
-
+geno,omics,pheno = aligned_table.((geno_file,omics_file,pheno_file))
+# This example assumes that measured omics are available for candidates.
 # Mask testing phenotypes. Fixed-effect columns remain observed for all IDs.
 allowmissing!(pheno, TRAIT)
 pheno[(length(train_ids) + 1):end, TRAIT] .= missing
