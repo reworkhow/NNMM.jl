@@ -1,6 +1,6 @@
 # NNMM.jl
 
-**Versión revisada 0.2.0.** [Cambios de modelo y compatibilidad](CAMBIOS_0.2.0.md) · [Resultados de validación](VALIDACION.md).
+**Versión revisada 0.2.0.** [Resultados de validación](VALIDACION.md).
 
 [![CI](https://github.com/reworkhow/NNMM.jl/actions/workflows/CI.yml/badge.svg)](https://github.com/reworkhow/NNMM.jl/actions/workflows/CI.yml)
 [![codecov](https://codecov.io/gh/reworkhow/NNMM.jl/branch/master/graph/badge.svg)](https://codecov.io/gh/reworkhow/NNMM.jl)
@@ -30,7 +30,7 @@ traits. List the phenotype columns in the second equation, for example
 `fit = runNNMM(layers, equations; chain_length=100, burnin=20, seed=42)`.
 
 Una semilla entera permite repetir el ajuste; `seed=false` elige una semilla
-nueva y la guarda en `seed.txt`. Véase [reproducibilidad y modo aleatorio](REPRODUCIBILIDAD_SEMILLA.md).
+nueva y la guarda en `seed.txt`. Véase [reproducibilidad y modo aleatorio](docs/src/manual/random_seeds.md).
 
 A single phenotype uses the original package workflow and returns its results
 dictionary. Multiple phenotypes use the joint latent-node and residual updates
@@ -205,7 +205,7 @@ using NNMM
 
 The v5 chain schema adds observed-response likelihood updates for partial phenotype
 records, trait-specific factor coding, typed selection summaries and public scale
-transforms. See [migration and verification status](IMPLEMENTATION_NOTES_v5.md).
+transforms. See [migration and verification status](docs/src/manual/multitrait_migration.md).
 Verification with Julia 1.10.10: all 608 tests passed, and the public partial-record
 example completed. The linked notes record the environment and limits; the historical
 validation report describes v4.
@@ -232,4 +232,4 @@ MIT License - see [LICENSE](LICENSE) for details.
 
 ### Correcciones y compatibilidad single/multitrait
 
-Ver [los cambios de la versión 0.2.0](CAMBIOS_0.2.0.md). Para usar el mismo motor con uno o varios caracteres finales, indicar `engine=:joint` en `runNNMM`. El valor predeterminado `:auto` conserva la selección histórica de motores. EPV single trait ahora incluye los efectos de la ecuación final; no añadir el intercepto otra vez.
+Para usar el mismo motor con uno o varios caracteres finales, indicar `engine=:joint` en `runNNMM`. El valor predeterminado `:auto` conserva la selección histórica de motores. EPV single trait ahora incluye los efectos de la ecuación final; no añadir el intercepto otra vez.

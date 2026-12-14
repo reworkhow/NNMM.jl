@@ -29,6 +29,8 @@ makedocs(
             "Missing Data Handling" => "manual/missing_data.md",
             "Skip Connection & Multi-Class Priors" => "manual/skip_connection.md",
             "Multitrait Bayes C" => "multitrait-bayesc.md",
+            "Multitrait Implementation and Migration" => "manual/multitrait_migration.md",
+            "Reproducible Random Seeds" => "manual/random_seeds.md",
             "Public Functions" => "manual/public.md",
         ],
         "Citing" => "citing/citing.md",
